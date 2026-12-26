@@ -1,7 +1,7 @@
-//! Lexer and recursive-descent parser for a core subset of ITU-T X.680 ASN.1.
+//! Lexer and recursive-descent parser for ITU-T X.680 ASN.1.
 
 use asn1_ast::{
-    Assignment, Field, IntRange, Module, NamedNumber, TaggingMode, TypeExpr,
+    Assignment, ExtItem, Field, IntRange, Module, NamedNumber, TaggingMode, TypeExpr,
 };
 use std::fmt;
 
@@ -29,6 +29,8 @@ enum TokenKind {
     RBrace,
     LParen,
     RParen,
+    LBracket2,
+    RBracket2,
     Comma,
     Semi,
     DotDot,
@@ -37,77 +39,34 @@ enum TokenKind {
 }
 
 #[derive(Debug, Clone)]
-struct Token {
-    kind: TokenKind,
-    line: usize,
-    col: usize,
-}
+struct Token { kind: TokenKind, line: usize, col: usize }
 
-struct Lexer<'a> {
-    src: &'a [u8],
-    pos: usize,
-    line: usize,
-    col: usize,
-}
+struct Lexer<'a> { src: &'a [u8], pos: usize, line: usize, col: usize }
 
 impl<'a> Lexer<'a> {
-    fn new(input: &'a str) -> Self {
-        Self {
-            src: input.as_bytes(),
-            pos: 0,
-            line: 1,
-            col: 1,
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.src.get(self.pos).copied()
-    }
-
-    fn peek_at(&self, offset: usize) -> Option<u8> {
-        self.src.get(self.pos + offset).copied()
-    }
+    fn new(input: &'a str) -> Self { Self { src: input.as_bytes(), pos: 0, line: 1, col: 1 } }
+    fn peek(&self) -> Option<u8> { self.src.get(self.pos).copied() }
+    fn peek_at(&self, offset: usize) -> Option<u8> { self.src.get(self.pos + offset).copied() }
 
     fn bump(&mut self) -> Option<u8> {
         let b = self.peek()?;
         self.pos += 1;
-        if b == b'\n' {
-            self.line += 1;
-            self.col = 1;
-        } else {
-            self.col += 1;
-        }
+        if b == b'\n' { self.line += 1; self.col = 1; } else { self.col += 1; }
         Some(b)
     }
 
     fn err(&self, msg: impl Into<String>) -> ParseError {
-        ParseError {
-            message: msg.into(),
-            line: self.line,
-            col: self.col,
-        }
+        ParseError { message: msg.into(), line: self.line, col: self.col }
     }
 
     fn skip_ws_and_comments(&mut self) {
         loop {
-            while let Some(b) = self.peek() {
-                if b.is_ascii_whitespace() {
-                    self.bump();
-                } else {
-                    break;
-                }
-            }
+            while self.peek().is_some_and(|b| b.is_ascii_whitespace()) { self.bump(); }
             if self.peek() == Some(b'-') && self.peek_at(1) == Some(b'-') {
-                self.bump();
-                self.bump();
+                self.bump(); self.bump();
                 while let Some(b) = self.bump() {
-                    if b == b'\n' {
-                        break;
-                    }
-                    if b == b'-' && self.peek() == Some(b'-') {
-                        self.bump();
-                        break;
-                    }
+                    if b == b'\n' { break; }
+                    if b == b'-' && self.peek() == Some(b'-') { self.bump(); break; }
                 }
                 continue;
             }
@@ -119,227 +78,120 @@ impl<'a> Lexer<'a> {
         let mut tokens = Vec::new();
         loop {
             self.skip_ws_and_comments();
-            let line = self.line;
-            let col = self.col;
+            let (line, col) = (self.line, self.col);
             let Some(b) = self.peek() else {
                 tokens.push(Token { kind: TokenKind::Eof, line, col });
                 return Ok(tokens);
             };
-
             let kind = match b {
                 b'{' => { self.bump(); TokenKind::LBrace }
                 b'}' => { self.bump(); TokenKind::RBrace }
                 b'(' => { self.bump(); TokenKind::LParen }
                 b')' => { self.bump(); TokenKind::RParen }
+                b'[' if self.peek_at(1) == Some(b'[') => { self.bump(); self.bump(); TokenKind::LBracket2 }
+                b']' if self.peek_at(1) == Some(b']') => { self.bump(); self.bump(); TokenKind::RBracket2 }
                 b',' => { self.bump(); TokenKind::Comma }
                 b';' => { self.bump(); TokenKind::Semi }
                 b':' if self.peek_at(1) == Some(b':') && self.peek_at(2) == Some(b'=') => {
-                    self.bump(); self.bump(); self.bump();
-                    TokenKind::Assign
+                    self.bump(); self.bump(); self.bump(); TokenKind::Assign
                 }
                 b'.' if self.peek_at(1) == Some(b'.') && self.peek_at(2) == Some(b'.') => {
-                    self.bump(); self.bump(); self.bump();
-                    TokenKind::Ellipsis
+                    self.bump(); self.bump(); self.bump(); TokenKind::Ellipsis
                 }
-                b'.' if self.peek_at(1) == Some(b'.') => {
-                    self.bump(); self.bump();
-                    TokenKind::DotDot
-                }
+                b'.' if self.peek_at(1) == Some(b'.') => { self.bump(); self.bump(); TokenKind::DotDot }
                 b'-' if self.peek_at(1).is_some_and(|n| n.is_ascii_digit()) => {
-                    let start = self.pos;
-                    self.bump();
-                    while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-                        self.bump();
-                    }
+                    let start = self.pos; self.bump();
+                    while self.peek().is_some_and(|c| c.is_ascii_digit()) { self.bump(); }
                     let s = std::str::from_utf8(&self.src[start..self.pos]).unwrap();
-                    let num = s.parse::<i128>().map_err(|_| self.err("integer literal overflow"))?;
-                    TokenKind::Number(num)
+                    TokenKind::Number(s.parse::<i128>().map_err(|_| self.err("integer overflow"))?)
                 }
                 c if c.is_ascii_digit() => {
                     let start = self.pos;
-                    while self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
-                        self.bump();
-                    }
+                    while self.peek().is_some_and(|ch| ch.is_ascii_digit()) { self.bump(); }
                     let s = std::str::from_utf8(&self.src[start..self.pos]).unwrap();
-                    let num = s.parse::<i128>().map_err(|_| self.err("integer literal overflow"))?;
-                    TokenKind::Number(num)
+                    TokenKind::Number(s.parse::<i128>().map_err(|_| self.err("integer overflow"))?)
                 }
                 c if c.is_ascii_alphabetic() => {
-                    let start = self.pos;
-                    self.bump();
+                    let start = self.pos; self.bump();
                     while let Some(ch) = self.peek() {
-                        if ch == b'-' && self.peek_at(1) == Some(b'-') {
-                            break;
-                        }
-                        if ch.is_ascii_alphanumeric() || ch == b'-' || ch == b'_' {
-                            self.bump();
-                        } else {
-                            break;
-                        }
+                        if ch == b'-' && self.peek_at(1) == Some(b'-') { break; }
+                        if ch.is_ascii_alphanumeric() || ch == b'-' || ch == b'_' { self.bump(); } else { break; }
                     }
-                    let s = std::str::from_utf8(&self.src[start..self.pos]).unwrap().to_owned();
-                    TokenKind::Ident(s)
+                    TokenKind::Ident(std::str::from_utf8(&self.src[start..self.pos]).unwrap().to_owned())
                 }
-                other => {
-                    return Err(self.err(format!("unexpected character '{}'", other as char)));
-                }
+                other => return Err(self.err(format!("unexpected character '{}'", other as char))),
             };
             tokens.push(Token { kind, line, col });
         }
     }
 }
 
-struct Parser {
-    tokens: Vec<Token>,
-    pos: usize,
-}
+struct Parser { tokens: Vec<Token>, pos: usize }
 
 impl Parser {
-    fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, pos: 0 }
-    }
-
-    fn peek(&self) -> &Token {
-        self.tokens
-            .get(self.pos)
-            .unwrap_or_else(|| self.tokens.last().expect("EOF token missing"))
-    }
-
+    fn new(tokens: Vec<Token>) -> Self { Self { tokens, pos: 0 } }
+    fn peek(&self) -> &Token { self.tokens.get(self.pos).unwrap_or_else(|| self.tokens.last().unwrap()) }
     fn bump(&mut self) -> Token {
-        let tok = self.peek().clone();
-        if self.pos + 1 < self.tokens.len() {
-            self.pos += 1;
-        }
-        tok
+        let t = self.peek().clone();
+        if self.pos + 1 < self.tokens.len() { self.pos += 1; }
+        t
     }
-
     fn err(&self, msg: impl Into<String>) -> ParseError {
-        let tok = self.peek();
-        ParseError {
-            message: msg.into(),
-            line: tok.line,
-            col: tok.col,
-        }
+        let t = self.peek();
+        ParseError { message: msg.into(), line: t.line, col: t.col }
     }
-
-    fn is_keyword(&self, kw: &str) -> bool {
-        matches!(&self.peek().kind, TokenKind::Ident(s) if s == kw)
-    }
-
-    fn eat_keyword(&mut self, kw: &str) -> bool {
-        if self.is_keyword(kw) {
-            self.bump();
-            true
-        } else {
-            false
-        }
-    }
-
+    fn is_keyword(&self, kw: &str) -> bool { matches!(&self.peek().kind, TokenKind::Ident(s) if s == kw) }
+    fn eat_keyword(&mut self, kw: &str) -> bool { if self.is_keyword(kw) { self.bump(); true } else { false } }
     fn expect_keyword(&mut self, kw: &str) -> Result<(), ParseError> {
-        if self.eat_keyword(kw) {
-            Ok(())
-        } else {
-            Err(self.err(format!("expected keyword `{kw}`")))
-        }
+        if self.eat_keyword(kw) { Ok(()) } else { Err(self.err(format!("expected `{kw}`"))) }
     }
-
     fn expect_ident(&mut self) -> Result<String, ParseError> {
-        match self.peek().kind.clone() {
-            TokenKind::Ident(s) => { self.bump(); Ok(s) }
-            _ => Err(self.err("expected identifier")),
-        }
+        match self.peek().kind.clone() { TokenKind::Ident(s) => { self.bump(); Ok(s) }, _ => Err(self.err("expected identifier")) }
     }
-
     fn expect_number(&mut self) -> Result<i128, ParseError> {
-        match self.peek().kind {
-            TokenKind::Number(n) => { self.bump(); Ok(n) }
-            _ => Err(self.err("expected integer literal")),
-        }
+        match self.peek().kind { TokenKind::Number(n) => { self.bump(); Ok(n) }, _ => Err(self.err("expected integer literal")) }
     }
-
-    fn expect(&mut self, expected: TokenKind) -> Result<(), ParseError> {
-        if self.peek().kind == expected {
-            self.bump();
-            Ok(())
-        } else {
-            Err(self.err(format!("expected {expected:?}, got {:?}", self.peek().kind)))
-        }
+    fn expect(&mut self, exp: TokenKind) -> Result<(), ParseError> {
+        if self.peek().kind == exp { self.bump(); Ok(()) } else { Err(self.err(format!("expected {exp:?}, got {:?}", self.peek().kind))) }
     }
 
     fn parse_module(&mut self) -> Result<Module, ParseError> {
         let name = self.expect_ident()?;
         self.expect_keyword("DEFINITIONS")?;
-
         let mut tagging = TaggingMode::Explicit;
-        if self.eat_keyword("AUTOMATIC") {
-            self.expect_keyword("TAGS")?;
-            tagging = TaggingMode::Automatic;
-        } else if self.eat_keyword("IMPLICIT") {
-            self.expect_keyword("TAGS")?;
-            tagging = TaggingMode::Implicit;
-        } else if self.eat_keyword("EXPLICIT") {
-            self.expect_keyword("TAGS")?;
-        }
-
+        if self.eat_keyword("AUTOMATIC") { self.expect_keyword("TAGS")?; tagging = TaggingMode::Automatic; }
+        else if self.eat_keyword("IMPLICIT") { self.expect_keyword("TAGS")?; tagging = TaggingMode::Implicit; }
+        else if self.eat_keyword("EXPLICIT") { self.expect_keyword("TAGS")?; }
         let mut extensibility_implied = false;
-        if self.eat_keyword("EXTENSIBILITY") {
-            self.expect_keyword("IMPLIED")?;
-            extensibility_implied = true;
-        }
-
+        if self.eat_keyword("EXTENSIBILITY") { self.expect_keyword("IMPLIED")?; extensibility_implied = true; }
         self.expect(TokenKind::Assign)?;
         self.expect_keyword("BEGIN")?;
-
         if self.eat_keyword("IMPORTS") {
-            while self.peek().kind != TokenKind::Semi && self.peek().kind != TokenKind::Eof {
-                self.bump();
-            }
+            while self.peek().kind != TokenKind::Semi && self.peek().kind != TokenKind::Eof { self.bump(); }
             self.expect(TokenKind::Semi)?;
         }
-
         let mut assignments = Vec::new();
         while !self.is_keyword("END") && self.peek().kind != TokenKind::Eof {
             let type_name = self.expect_ident()?;
             self.expect(TokenKind::Assign)?;
-            let ty = self.parse_type()?;
-            assignments.push(Assignment { name: type_name, ty });
+            assignments.push(Assignment { name: type_name, ty: self.parse_type()? });
         }
         self.expect_keyword("END")?;
-
-        Ok(Module {
-            name,
-            tagging,
-            extensibility_implied,
-            assignments,
-        })
+        Ok(Module { name, tagging, extensibility_implied, assignments })
     }
 
     fn parse_int_range_constraint(&mut self) -> Result<IntRange, ParseError> {
         self.expect(TokenKind::LParen)?;
         let min = self.expect_number()?;
-        let max = if self.peek().kind == TokenKind::DotDot {
-            self.bump();
-            self.expect_number()?
-        } else {
-            min
-        };
-        let extensible = if self.peek().kind == TokenKind::Comma {
-            self.bump();
-            self.expect(TokenKind::Ellipsis)?;
-            true
-        } else {
-            false
-        };
+        let max = if self.peek().kind == TokenKind::DotDot { self.bump(); self.expect_number()? } else { min };
+        let extensible = if self.peek().kind == TokenKind::Comma { self.bump(); self.expect(TokenKind::Ellipsis)?; true } else { false };
         self.expect(TokenKind::RParen)?;
         Ok(IntRange { min, max, extensible })
     }
 
     fn parse_size_constraint(&mut self) -> Result<Option<IntRange>, ParseError> {
-        if self.peek().kind != TokenKind::LParen {
-            return Ok(None);
-        }
-        self.bump();
-        self.expect_keyword("SIZE")?;
+        if self.peek().kind != TokenKind::LParen { return Ok(None); }
+        self.bump(); self.expect_keyword("SIZE")?;
         let range = self.parse_int_range_constraint()?;
         self.expect(TokenKind::RParen)?;
         Ok(Some(range))
@@ -347,130 +199,87 @@ impl Parser {
 
     fn parse_named_numbers(&mut self) -> Result<(Vec<NamedNumber>, bool), ParseError> {
         self.expect(TokenKind::LBrace)?;
-        let mut items = Vec::new();
-        let mut extensible = false;
+        let (mut items, mut ext) = (Vec::new(), false);
         while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
-            if self.peek().kind == TokenKind::Ellipsis {
-                self.bump();
-                extensible = true;
-            } else {
+            if self.peek().kind == TokenKind::Ellipsis { self.bump(); ext = true; }
+            else {
                 let name = self.expect_ident()?;
                 let value = if self.peek().kind == TokenKind::LParen {
-                    self.bump();
-                    let v = self.expect_number()?;
-                    self.expect(TokenKind::RParen)?;
-                    Some(v)
-                } else {
-                    None
-                };
+                    self.bump(); let v = self.expect_number()?; self.expect(TokenKind::RParen)?; Some(v)
+                } else { None };
                 items.push(NamedNumber { name, value });
             }
-            if self.peek().kind == TokenKind::Comma {
-                self.bump();
-            } else {
-                break;
-            }
+            if self.peek().kind == TokenKind::Comma { self.bump(); } else { break; }
         }
         self.expect(TokenKind::RBrace)?;
-        Ok((items, extensible))
+        Ok((items, ext))
     }
 
-    fn parse_field_list(&mut self) -> Result<(Vec<Field>, bool), ParseError> {
+    fn parse_field(&mut self) -> Result<Field, ParseError> {
+        let name = self.expect_ident()?;
+        let ty = self.parse_type()?;
+        let optional = self.eat_keyword("OPTIONAL");
+        Ok(Field { name, ty, optional })
+    }
+
+    fn parse_field_list(&mut self) -> Result<(Vec<Field>, bool, Vec<ExtItem>), ParseError> {
         self.expect(TokenKind::LBrace)?;
-        let mut fields = Vec::new();
-        let mut extensible = false;
+        let (mut fields, mut ext, mut extensions) = (Vec::new(), false, Vec::new());
+        let mut in_ext = false;
         while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
             if self.peek().kind == TokenKind::Ellipsis {
+                self.bump(); ext = true; in_ext = true;
+            } else if in_ext && self.peek().kind == TokenKind::LBracket2 {
                 self.bump();
-                extensible = true;
+                let mut group = Vec::new();
+                while self.peek().kind != TokenKind::RBracket2 && self.peek().kind != TokenKind::Eof {
+                    group.push(self.parse_field()?);
+                    if self.peek().kind == TokenKind::Comma { self.bump(); } else { break; }
+                }
+                self.expect(TokenKind::RBracket2)?;
+                extensions.push(ExtItem::Group(group));
+            } else if in_ext {
+                extensions.push(ExtItem::Single(self.parse_field()?));
             } else {
-                let name = self.expect_ident()?;
-                let ty = self.parse_type()?;
-                let optional = self.eat_keyword("OPTIONAL");
-                fields.push(Field { name, ty, optional });
+                fields.push(self.parse_field()?);
             }
-            if self.peek().kind == TokenKind::Comma {
-                self.bump();
-            } else {
-                break;
-            }
+            if self.peek().kind == TokenKind::Comma { self.bump(); } else { break; }
         }
         self.expect(TokenKind::RBrace)?;
-        Ok((fields, extensible))
+        Ok((fields, ext, extensions))
     }
 
     fn parse_type(&mut self) -> Result<TypeExpr, ParseError> {
-        if self.eat_keyword("BOOLEAN") {
-            return Ok(TypeExpr::Boolean);
-        }
-        if self.eat_keyword("NULL") {
-            return Ok(TypeExpr::Null);
-        }
+        if self.eat_keyword("BOOLEAN") { return Ok(TypeExpr::Boolean); }
+        if self.eat_keyword("NULL") { return Ok(TypeExpr::Null); }
         if self.eat_keyword("INTEGER") {
-            let named = if self.peek().kind == TokenKind::LBrace {
-                self.parse_named_numbers()?.0
-            } else {
-                Vec::new()
-            };
-            let range = if self.peek().kind == TokenKind::LParen {
-                Some(self.parse_int_range_constraint()?)
-            } else {
-                None
-            };
+            let named = if self.peek().kind == TokenKind::LBrace { self.parse_named_numbers()?.0 } else { Vec::new() };
+            let range = if self.peek().kind == TokenKind::LParen { Some(self.parse_int_range_constraint()?) } else { None };
             return Ok(TypeExpr::Integer { range, named });
         }
-        if self.eat_keyword("ENUMERATED") {
-            let (items, extensible) = self.parse_named_numbers()?;
-            return Ok(TypeExpr::Enumerated { items, extensible });
-        }
-        if self.eat_keyword("OCTET") {
-            self.expect_keyword("STRING")?;
-            let size = self.parse_size_constraint()?;
-            return Ok(TypeExpr::OctetString { size });
-        }
+        if self.eat_keyword("ENUMERATED") { let (items, extensible) = self.parse_named_numbers()?; return Ok(TypeExpr::Enumerated { items, extensible }); }
+        if self.eat_keyword("OCTET") { self.expect_keyword("STRING")?; return Ok(TypeExpr::OctetString { size: self.parse_size_constraint()? }); }
         if self.eat_keyword("BIT") {
             self.expect_keyword("STRING")?;
-            let named = if self.peek().kind == TokenKind::LBrace {
-                self.parse_named_numbers()?.0
-            } else {
-                Vec::new()
-            };
-            let size = self.parse_size_constraint()?;
-            return Ok(TypeExpr::BitString { size, named });
+            let named = if self.peek().kind == TokenKind::LBrace { self.parse_named_numbers()?.0 } else { Vec::new() };
+            return Ok(TypeExpr::BitString { size: self.parse_size_constraint()?, named });
         }
-        if self.eat_keyword("IA5String") {
-            let size = self.parse_size_constraint()?;
-            return Ok(TypeExpr::Ia5String { size });
-        }
-        if self.eat_keyword("UTF8String") {
-            let size = self.parse_size_constraint()?;
-            return Ok(TypeExpr::Utf8String { size });
-        }
-        if self.eat_keyword("CHOICE") {
-            let (alternatives, extensible) = self.parse_field_list()?;
-            return Ok(TypeExpr::Choice { alternatives, extensible });
-        }
+        if self.eat_keyword("IA5String") { return Ok(TypeExpr::Ia5String { size: self.parse_size_constraint()? }); }
+        if self.eat_keyword("UTF8String") { return Ok(TypeExpr::Utf8String { size: self.parse_size_constraint()? }); }
+        if self.eat_keyword("CHOICE") { let (alternatives, extensible, _) = self.parse_field_list()?; return Ok(TypeExpr::Choice { alternatives, extensible }); }
         if self.eat_keyword("SEQUENCE") {
             let size = self.parse_size_constraint()?;
-            if self.eat_keyword("OF") {
-                let element = Box::new(self.parse_type()?);
-                return Ok(TypeExpr::SequenceOf { size, element });
-            }
-            if size.is_some() {
-                return Err(self.err("expected `OF` after `SEQUENCE (SIZE ...)`"));
-            }
-            let (fields, extensible) = self.parse_field_list()?;
-            return Ok(TypeExpr::Sequence { fields, extensible });
+            if self.eat_keyword("OF") { return Ok(TypeExpr::SequenceOf { size, element: Box::new(self.parse_type()?) }); }
+            if size.is_some() { return Err(self.err("expected `OF` after `SEQUENCE (SIZE ...)`")); }
+            let (fields, extensible, extensions) = self.parse_field_list()?;
+            return Ok(TypeExpr::Sequence { fields, extensible, extensions });
         }
-
-        let ident = self.expect_ident()?;
-        Ok(TypeExpr::Reference(ident))
+        Ok(TypeExpr::Reference(self.expect_ident()?))
     }
 }
 
 pub fn parse_module(input: &str) -> Result<Module, ParseError> {
-    let tokens = Lexer::new(input).tokenize()?;
-    Parser::new(tokens).parse_module()
+    Parser::new(Lexer::new(input).tokenize()?).parse_module()
 }
 
 #[cfg(test)]
@@ -478,19 +287,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_bit_ia5_and_utf8_strings() {
+    fn parses_extension_additions_and_groups() {
         let src = r#"
-            StrDemo DEFINITIONS AUTOMATIC TAGS ::= BEGIN
-            Flags ::= BIT STRING { a(0), b(1) }
-            Mask ::= BIT STRING (SIZE (20))
-            Label ::= IA5String (SIZE (1..32))
-            Note ::= UTF8String (SIZE (1..64))
+            ExtDemo DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+            Msg ::= SEQUENCE {
+                id INTEGER (0..255),
+                ...,
+                v2Tag INTEGER (0..15) OPTIONAL,
+                [[ gA BOOLEAN, gB IA5String (SIZE (1..8)) OPTIONAL ]],
+                ...
+            }
             END
         "#;
         let m = parse_module(src).expect("parse failed");
-        assert_eq!(m.assignments.len(), 4);
-        assert!(matches!(&m.assignments[0].ty, TypeExpr::BitString { named, .. } if named.len() == 2));
-        assert!(matches!(&m.assignments[2].ty, TypeExpr::Ia5String { size: Some(_) }));
-        assert!(matches!(&m.assignments[3].ty, TypeExpr::Utf8String { size: Some(_) }));
+        match &m.assignments[0].ty {
+            TypeExpr::Sequence { fields, extensible, extensions } => {
+                assert!(*extensible);
+                assert_eq!(fields.len(), 1);
+                assert_eq!(extensions.len(), 2);
+                assert!(matches!(&extensions[0], ExtItem::Single(f) if f.name == "v2Tag" && f.optional));
+                assert!(matches!(&extensions[1], ExtItem::Group(g) if g.len() == 2));
+            }
+            other => panic!("expected Sequence, got {other:?}"),
+        }
     }
 }

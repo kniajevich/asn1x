@@ -42,6 +42,12 @@ pub struct Field {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtItem {
+    Single(Field),
+    Group(Vec<Field>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeExpr {
     Boolean,
     Null,
@@ -69,6 +75,7 @@ pub enum TypeExpr {
     Sequence {
         fields: Vec<Field>,
         extensible: bool,
+        extensions: Vec<ExtItem>,
     },
     Choice {
         alternatives: Vec<Field>,
