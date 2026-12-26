@@ -47,10 +47,11 @@ fn rust_type(ty: &TypeExpr) -> String {
         TypeExpr::Ia5String { .. }
         | TypeExpr::Utf8String { .. }
         | TypeExpr::VisibleString { .. }
-        | TypeExpr::PrintableString { .. } => "String".to_owned(),
-        TypeExpr::SequenceOf { element, .. } => format!("Vec<{}>", rust_type(element)),
+        | TypeExpr::PrintableString { .. }
+        | TypeExpr::NumericString { .. } => "String".to_owned(),
+        TypeExpr::SequenceOf { element, .. } | TypeExpr::SetOf { element, .. } => format!("Vec<{}>", rust_type(element)),
         TypeExpr::Reference(r) => to_pascal_case(r),
-        TypeExpr::Sequence { .. } | TypeExpr::Choice { .. } => "()".to_owned(),
+        TypeExpr::Sequence { .. } | TypeExpr::Set { .. } | TypeExpr::Choice { .. } => "()".to_owned(),
     }
 }
 
@@ -58,6 +59,19 @@ fn size_constraint_expr(size: &Option<IntRange>) -> String {
     match size {
         Some(r) => format!("Some(SizeConstraint {{ min: {}, max: {}, extensible: {} }})", r.min, r.max, r.extensible),
         None => "None".to_owned(),
+    }
+}
+
+fn rust_byte_slice(alpha: &[u8]) -> String {
+    let items: Vec<String> = alpha.iter().map(|b| format!("0x{b:02x}u8")).collect();
+    format!("&[{}]", items.join(", "))
+}
+
+fn string_cap_expr(size: &Option<IntRange>) -> usize {
+    match size {
+        Some(r) if !r.extensible && r.max >= 0 => r.max as usize,
+        Some(r) if r.max >= 0 => (r.max as usize).max(2048),
+        _ => 65_536,
     }
 }
 
@@ -155,17 +169,28 @@ fn emit_encode(out: &mut String, indent: &str, ty: &TypeExpr, val_ref: &str) {
         TypeExpr::Integer { range: None, .. } => { let _ = writeln!(out, "{indent}w.write_unconstrained_int(rule, *{val_ref})?;"); }
         TypeExpr::OctetString { size } => { let _ = writeln!(out, "{indent}w.write_octet_string(rule, ({val_ref}).as_slice(), {})?;", size_constraint_expr(size)); }
         TypeExpr::BitString { size, named } => { let _ = writeln!(out, "{indent}w.write_bit_string(rule, ({val_ref}).0.as_slice(), ({val_ref}).1, {}, {})?;", size_constraint_expr(size), !named.is_empty()); }
-        TypeExpr::Ia5String { size } => { let _ = writeln!(out, "{indent}w.write_ia5_string(rule, ({val_ref}).as_bytes(), {})?;", size_constraint_expr(size)); }
-        TypeExpr::VisibleString { size } => {
+        TypeExpr::Ia5String { size, from: None } => { let _ = writeln!(out, "{indent}w.write_ia5_string(rule, ({val_ref}).as_bytes(), {})?;", size_constraint_expr(size)); }
+        TypeExpr::Ia5String { size, from: Some(alpha) } => { let _ = writeln!(out, "{indent}w.write_permitted_string(rule, ({val_ref}).as_bytes(), {}, {})?;", rust_byte_slice(alpha), size_constraint_expr(size)); }
+        TypeExpr::VisibleString { size, from: None } => {
             let _ = writeln!(out, "{indent}if !({}) {{ return Err(CodecError::ValueOutOfRange); }}", rust_visible_check(&format!("({val_ref}).as_bytes()")));
             let _ = writeln!(out, "{indent}w.write_ia5_string(rule, ({val_ref}).as_bytes(), {})?;", size_constraint_expr(size));
         }
-        TypeExpr::PrintableString { size } => {
+        TypeExpr::VisibleString { size, from: Some(alpha) } => {
+            let _ = writeln!(out, "{indent}if !({}) {{ return Err(CodecError::ValueOutOfRange); }}", rust_visible_check(&format!("({val_ref}).as_bytes()")));
+            let _ = writeln!(out, "{indent}w.write_permitted_string(rule, ({val_ref}).as_bytes(), {}, {})?;", rust_byte_slice(alpha), size_constraint_expr(size));
+        }
+        TypeExpr::PrintableString { size, from: None } => {
             let _ = writeln!(out, "{indent}if !({}) {{ return Err(CodecError::ValueOutOfRange); }}", rust_printable_check(&format!("({val_ref}).as_bytes()")));
             let _ = writeln!(out, "{indent}w.write_ia5_string(rule, ({val_ref}).as_bytes(), {})?;", size_constraint_expr(size));
         }
+        TypeExpr::PrintableString { size, from: Some(alpha) } => {
+            let _ = writeln!(out, "{indent}if !({}) {{ return Err(CodecError::ValueOutOfRange); }}", rust_printable_check(&format!("({val_ref}).as_bytes()")));
+            let _ = writeln!(out, "{indent}w.write_permitted_string(rule, ({val_ref}).as_bytes(), {}, {})?;", rust_byte_slice(alpha), size_constraint_expr(size));
+        }
+        TypeExpr::NumericString { size, from: None } => { let _ = writeln!(out, "{indent}w.write_numeric_string(rule, ({val_ref}).as_bytes(), {})?;", size_constraint_expr(size)); }
+        TypeExpr::NumericString { size, from: Some(alpha) } => { let _ = writeln!(out, "{indent}w.write_permitted_string(rule, ({val_ref}).as_bytes(), {}, {})?;", rust_byte_slice(alpha), size_constraint_expr(size)); }
         TypeExpr::Utf8String { .. } => { let _ = writeln!(out, "{indent}w.write_utf8_string(rule, ({val_ref}).as_str())?;"); }
-        TypeExpr::SequenceOf { size, element } => {
+        TypeExpr::SequenceOf { size, element } | TypeExpr::SetOf { size, element } => {
             let _ = writeln!(out, "{indent}w.write_sequence_of_len(rule, ({val_ref}).len(), {})?;", size_constraint_expr(size));
             let _ = writeln!(out, "{indent}for item in ({val_ref}).iter() {{");
             emit_encode(out, &format!("{indent}    "), element, "item");
@@ -185,13 +210,29 @@ fn emit_decode_expr(ty: &TypeExpr) -> String {
             else { format!("r.read_constrained_int(rule, {}, {})?", r.min, r.max) }
         }
         TypeExpr::Integer { range: None, .. } => "r.read_unconstrained_int(rule)?".to_owned(),
-        TypeExpr::OctetString { size } => format!("{{ let _hdr = r.read_octet_string_header(rule, {})?; let mut _buf = vec![0u8; _hdr.len]; r.read_octet_string_body(_hdr, &mut _buf)?; _buf }}", size_constraint_expr(size)),
+        TypeExpr::OctetString { size } => match size {
+            None => "{ let mut _buf = Vec::new(); loop { let (_ch, _more) = r.read_length_fragment(rule)?; let _st = _buf.len(); _buf.resize(_st + _ch, 0u8); r.read_bytes_raw(&mut _buf[_st..])?; if !_more { break; } } _buf }".to_owned(),
+            Some(sc) if !sc.extensible && sc.max >= 65_536 => format!(
+                "{{ let mut _buf = Vec::new(); loop {{ let (_ch, _more) = r.read_length_fragment(rule)?; let _st = _buf.len(); _buf.resize(_st + _ch, 0u8); r.read_bytes_raw(&mut _buf[_st..])?; if !_more {{ break; }} }} if _buf.len() < {} || _buf.len() > {} {{ return Err(CodecError::ValueOutOfRange); }} _buf }}",
+                sc.min, sc.max
+            ),
+            Some(sc) if sc.extensible => format!(
+                "{{ if r.read_bit()? {{ let mut _buf = Vec::new(); loop {{ let (_ch, _more) = r.read_length_fragment(rule)?; let _st = _buf.len(); _buf.resize(_st + _ch, 0u8); r.read_bytes_raw(&mut _buf[_st..])?; if !_more {{ break; }} }} _buf }} else {{ let _hdr = r.read_octet_string_header(rule, Some(SizeConstraint {{ min: {}, max: {}, extensible: false }}))?; let mut _buf = vec![0u8; _hdr.len]; r.read_octet_string_body(_hdr, &mut _buf)?; _buf }} }}",
+                sc.min, sc.max
+            ),
+            _ => format!("{{ let _hdr = r.read_octet_string_header(rule, {})?; let mut _buf = vec![0u8; _hdr.len]; r.read_octet_string_body(_hdr, &mut _buf)?; _buf }}", size_constraint_expr(size)),
+        },
         TypeExpr::BitString { size, .. } => format!("{{ let _hdr = r.read_bit_string_header(rule, {})?; let mut _buf = vec![0u8; _hdr.byte_len]; r.read_bit_string_body(_hdr, &mut _buf)?; (_buf, _hdr.bit_len) }}", size_constraint_expr(size)),
-        TypeExpr::Ia5String { size } => format!("{{ let _hdr = r.read_ia5_string_header(rule, {})?; let mut _buf = vec![0u8; _hdr.len]; r.read_ia5_string_body(rule, _hdr, &mut _buf)?; String::from_utf8(_buf).map_err(|_| CodecError::NonCanonicalEncoding)? }}", size_constraint_expr(size)),
-        TypeExpr::VisibleString { size } => format!("{{ let _hdr = r.read_ia5_string_header(rule, {})?; let mut _buf = vec![0u8; _hdr.len]; r.read_ia5_string_body(rule, _hdr, &mut _buf)?; if !({}) {{ return Err(CodecError::NonCanonicalEncoding); }} String::from_utf8(_buf).map_err(|_| CodecError::NonCanonicalEncoding)? }}", size_constraint_expr(size), rust_visible_check("_buf")),
-        TypeExpr::PrintableString { size } => format!("{{ let _hdr = r.read_ia5_string_header(rule, {})?; let mut _buf = vec![0u8; _hdr.len]; r.read_ia5_string_body(rule, _hdr, &mut _buf)?; if !({}) {{ return Err(CodecError::NonCanonicalEncoding); }} String::from_utf8(_buf).map_err(|_| CodecError::NonCanonicalEncoding)? }}", size_constraint_expr(size), rust_printable_check("_buf")),
-        TypeExpr::Utf8String { .. } => "{ let _len = r.read_utf8_string_len(rule)?; let mut _buf = vec![0u8; _len]; r.read_bytes_raw(&mut _buf)?; String::from_utf8(_buf).map_err(|_| CodecError::NonCanonicalEncoding)? }".to_owned(),
-        TypeExpr::SequenceOf { size, element } => format!("{{ let _len = r.read_sequence_of_len(rule, {})?; let mut _items = Vec::with_capacity(_len); for _ in 0.._len {{ _items.push({}); }} _items }}", size_constraint_expr(size), emit_decode_expr(element)),
+        TypeExpr::Ia5String { size, from: None } => format!("{{ let _hdr = r.read_ia5_string_header(rule, {})?; let mut _buf = vec![0u8; _hdr.len]; r.read_ia5_string_body(rule, _hdr, &mut _buf)?; String::from_utf8(_buf).map_err(|_| CodecError::NonCanonicalEncoding)? }}", size_constraint_expr(size)),
+        TypeExpr::Ia5String { size, from: Some(alpha) } => format!("{{ let mut _buf = vec![0u8; {}]; let _n = r.read_permitted_string_into(rule, {}, {}, &mut _buf)?; _buf.truncate(_n); String::from_utf8(_buf).map_err(|_| CodecError::NonCanonicalEncoding)? }}", string_cap_expr(size), rust_byte_slice(alpha), size_constraint_expr(size)),
+        TypeExpr::VisibleString { size, from: None } => format!("{{ let _hdr = r.read_ia5_string_header(rule, {})?; let mut _buf = vec![0u8; _hdr.len]; r.read_ia5_string_body(rule, _hdr, &mut _buf)?; if !({}) {{ return Err(CodecError::NonCanonicalEncoding); }} String::from_utf8(_buf).map_err(|_| CodecError::NonCanonicalEncoding)? }}", size_constraint_expr(size), rust_visible_check("_buf")),
+        TypeExpr::VisibleString { size, from: Some(alpha) } => format!("{{ let mut _buf = vec![0u8; {}]; let _n = r.read_permitted_string_into(rule, {}, {}, &mut _buf)?; _buf.truncate(_n); if !({}) {{ return Err(CodecError::NonCanonicalEncoding); }} String::from_utf8(_buf).map_err(|_| CodecError::NonCanonicalEncoding)? }}", string_cap_expr(size), rust_byte_slice(alpha), size_constraint_expr(size), rust_visible_check("_buf")),
+        TypeExpr::PrintableString { size, from: None } => format!("{{ let _hdr = r.read_ia5_string_header(rule, {})?; let mut _buf = vec![0u8; _hdr.len]; r.read_ia5_string_body(rule, _hdr, &mut _buf)?; if !({}) {{ return Err(CodecError::NonCanonicalEncoding); }} String::from_utf8(_buf).map_err(|_| CodecError::NonCanonicalEncoding)? }}", size_constraint_expr(size), rust_printable_check("_buf")),
+        TypeExpr::PrintableString { size, from: Some(alpha) } => format!("{{ let mut _buf = vec![0u8; {}]; let _n = r.read_permitted_string_into(rule, {}, {}, &mut _buf)?; _buf.truncate(_n); if !({}) {{ return Err(CodecError::NonCanonicalEncoding); }} String::from_utf8(_buf).map_err(|_| CodecError::NonCanonicalEncoding)? }}", string_cap_expr(size), rust_byte_slice(alpha), size_constraint_expr(size), rust_printable_check("_buf")),
+        TypeExpr::NumericString { size, from: None } => format!("{{ let mut _buf = vec![0u8; {}]; let _n = r.read_numeric_string_into(rule, {}, &mut _buf)?; _buf.truncate(_n); String::from_utf8(_buf).map_err(|_| CodecError::NonCanonicalEncoding)? }}", string_cap_expr(size), size_constraint_expr(size)),
+        TypeExpr::NumericString { size, from: Some(alpha) } => format!("{{ let mut _buf = vec![0u8; {}]; let _n = r.read_permitted_string_into(rule, {}, {}, &mut _buf)?; _buf.truncate(_n); String::from_utf8(_buf).map_err(|_| CodecError::NonCanonicalEncoding)? }}", string_cap_expr(size), rust_byte_slice(alpha), size_constraint_expr(size)),
+        TypeExpr::Utf8String { .. } => "{ let mut _buf = Vec::new(); loop { let (_ch, _more) = r.read_length_fragment(rule)?; let _st = _buf.len(); _buf.resize(_st + _ch, 0u8); r.read_bytes_raw(&mut _buf[_st..])?; if !_more { break; } } String::from_utf8(_buf).map_err(|_| CodecError::NonCanonicalEncoding)? }".to_owned(),
+        TypeExpr::SequenceOf { size, element } | TypeExpr::SetOf { size, element } => format!("{{ let _len = r.read_sequence_of_len(rule, {})?; let mut _items = Vec::with_capacity(_len); for _ in 0.._len {{ _items.push({}); }} _items }}", size_constraint_expr(size), emit_decode_expr(element)),
         TypeExpr::Reference(name) => format!("{}::decode(r, rule)?", to_pascal_case(name)),
         _ => "return Err(CodecError::UnsupportedExtension)".to_owned(),
     }
@@ -332,7 +373,9 @@ pub fn generate_rust_types(module: &Module) -> String {
     for assign in &module.assignments {
         let ty_name = to_pascal_case(&assign.name);
         match &assign.ty {
-            TypeExpr::Sequence { fields, extensible, extensions } => emit_seq_struct(&mut out, &ty_name, fields, *extensible, extensions, &module.assignments),
+            TypeExpr::Sequence { fields, extensible, extensions } | TypeExpr::Set { fields, extensible, extensions } => {
+                emit_seq_struct(&mut out, &ty_name, fields, *extensible, extensions, &module.assignments);
+            }
             TypeExpr::Choice { alternatives, extensible, extensions } => {
                 let ext_alts = flatten_choice_extensions(extensions);
                 let _ = writeln!(out, "#[derive(Debug, Clone, PartialEq, Eq)]\npub enum {ty_name} {{");
@@ -479,8 +522,8 @@ mod tests {
                         extensible: false,
                         fields: vec![
                             Field { name: "flag".to_owned(), ty: TypeExpr::Boolean, optional: false, default: Some(DefaultValue::Bool(true)) },
-                            Field { name: "label".to_owned(), ty: TypeExpr::VisibleString { size: None }, optional: false, default: Some(DefaultValue::Str("ok".to_owned())) },
-                            Field { name: "code".to_owned(), ty: TypeExpr::PrintableString { size: None }, optional: false, default: None },
+                            Field { name: "label".to_owned(), ty: TypeExpr::VisibleString { size: None, from: None }, optional: false, default: Some(DefaultValue::Str("ok".to_owned())) },
+                            Field { name: "code".to_owned(), ty: TypeExpr::PrintableString { size: None, from: None }, optional: false, default: None },
                         ],
                         extensions: Vec::new(),
                     },
@@ -505,5 +548,27 @@ mod tests {
         assert!(code.contains("Self::B => {"));
         assert!(code.contains("Self::C(v) => {"));
         assert!(code.contains("write_normally_small_nonneg(rule, 1)"));
+    }
+
+    #[test]
+    fn emits_numeric_from_and_set() {
+        let module = Module {
+            name: "Demo9".to_owned(),
+            tagging: TaggingMode::Automatic,
+            extensibility_implied: false,
+            assignments: vec![
+                Assignment { name: "Pin".to_owned(), ty: TypeExpr::NumericString { size: Some(IntRange { min: 1, max: 8, extensible: false }), from: None } },
+                Assignment { name: "Hex".to_owned(), ty: TypeExpr::Ia5String { size: Some(IntRange { min: 2, max: 4, extensible: false }), from: Some(b"0123456789ABCDEF".to_vec()) } },
+                Assignment { name: "BoxSet".to_owned(), ty: TypeExpr::Set { extensible: false, fields: vec![Field { name: "a".to_owned(), ty: TypeExpr::Boolean, optional: false, default: None }], extensions: Vec::new() } },
+                Assignment { name: "FlagSet".to_owned(), ty: TypeExpr::SetOf { size: Some(IntRange { min: 1, max: 4, extensible: false }), element: Box::new(TypeExpr::Boolean) } },
+            ],
+        };
+        let code = generate_rust_types(&module);
+        assert!(code.contains("write_numeric_string"));
+        assert!(code.contains("read_numeric_string_into"));
+        assert!(code.contains("write_permitted_string"));
+        assert!(code.contains("0x30u8"));
+        assert!(code.contains("pub struct BoxSet"));
+        assert!(code.contains("pub struct FlagSet(pub Vec<bool>);"));
     }
 }
