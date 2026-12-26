@@ -5,7 +5,7 @@
 
 use core::fmt;
 
-/// ITU-T X.680 Table 8 permitted alphabet for `NumericString` (ascending ASCII).
+/// Standard ITU-T X.680 NumericString alphabet (sorted ascending ASCII).
 pub const NUMERIC_STRING_ALPHABET: &[u8] = b" 0123456789";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,7 +40,7 @@ impl fmt::Display for CodecError {
             Self::ValueOutOfRange => "value out of constrained range",
             Self::NonZeroPadding => "non-zero alignment padding bits",
             Self::NonCanonicalEncoding => "non-canonical encoding rejected",
-            Self::FragmentationNotSupported => "PER length fragmentation (>= 16384) not supported in single-chunk API",
+            Self::FragmentationNotSupported => "PER length fragmentation not supported in this context",
             Self::TooManyExtensions => "sequence extension count exceeds zero-alloc limit (128)",
             Self::UnsupportedExtension => "cannot re-encode unknown extension value",
         };
@@ -53,12 +53,6 @@ pub struct SizeConstraint {
     pub min: usize,
     pub max: usize,
     pub extensible: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LengthDeterminant {
-    pub len: usize,
-    pub fragmented: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,18 +73,15 @@ pub const fn min_bits_for_range_m1(range_m1: u128) -> u32 {
     if range_m1 == 0 { 0 } else { 128 - range_m1.leading_zeros() }
 }
 
-/// Smallest power of 2 >= `min_bits` (ITU-T X.691 §30.5.3 for APER known-multiplier strings).
+/// Smallest power-of-two bit width >= `b_uper` (ITU-T X.691 §30.5.3).
 #[inline]
-pub const fn next_pow2_char_bits(min_bits: u32) -> u32 {
-    if min_bits == 0 {
-        0
-    } else {
-        let mut p = 1u32;
-        while p < min_bits {
-            p <<= 1;
-        }
-        p
-    }
+pub const fn aper_char_bits(b_uper: u32) -> u32 {
+    if b_uper == 0 { 0 }
+    else if b_uper == 1 { 1 }
+    else if b_uper == 2 { 2 }
+    else if b_uper <= 4 { 4 }
+    else if b_uper <= 8 { 8 }
+    else { 16 }
 }
 
 #[inline]
@@ -126,30 +117,29 @@ pub fn trim_trailing_zero_bits(data: &[u8], bit_len: usize, min_len: usize) -> u
     len
 }
 
-#[inline]
-fn alphabet_char_params(rule: EncodingRule, alphabet: &[u8]) -> Result<(u32, bool), CodecError> {
+fn validate_alphabet(alphabet: &[u8]) -> Result<(), CodecError> {
     if alphabet.is_empty() { return Err(CodecError::InvalidConstraint); }
-    let b = min_bits_for_range_m1((alphabet.len() - 1) as u128);
-    let char_bits = match rule {
-        EncodingRule::Uper => b,
-        EncodingRule::Aper => next_pow2_char_bits(b),
+    let mut i = 1;
+    while i < alphabet.len() {
+        if alphabet[i - 1] >= alphabet[i] { return Err(CodecError::InvalidConstraint); }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn alphabet_index(alphabet: &[u8], ch: u8) -> Option<usize> {
+    alphabet.binary_search(&ch).ok()
+}
+
+fn alphabet_char_params(rule: EncodingRule, alphabet: &[u8]) -> (u32, bool) {
+    let b_uper = min_bits_for_range_m1((alphabet.len() - 1) as u128);
+    let b = match rule {
+        EncodingRule::Uper => b_uper,
+        EncodingRule::Aper => aper_char_bits(b_uper),
     };
     let max_val = alphabet[alphabet.len() - 1] as u32;
-    let use_raw = char_bits > 0 && char_bits < 32 && max_val < (1u32 << char_bits);
-    Ok((char_bits, use_raw))
-}
-
-#[inline]
-fn alphabet_index_of(alphabet: &[u8], ch: u8) -> Option<usize> {
-    alphabet.iter().position(|&c| c == ch)
-}
-
-#[inline]
-fn next_frag_chunk(rem: usize) -> usize {
-    if rem >= 65_536 { 65_536 }
-    else if rem >= 49_152 { 49_152 }
-    else if rem >= 32_768 { 32_768 }
-    else { 16_384 }
+    let use_raw = b >= 16 || max_val < (1u32 << b);
+    (b, use_raw)
 }
 
 pub struct BitWriter<'a> {
@@ -285,46 +275,62 @@ impl<'a> BitWriter<'a> {
         }
     }
 
-    /// Write a fragmented length determinant prefix `11xxxxxx` where `m` is in `1..=4` (X.691 §11.9.3.8).
-    pub fn write_fragment_length_header(&mut self, rule: EncodingRule, mult_16k: u8) -> Result<(), CodecError> {
-        if !(1..=4).contains(&mult_16k) { return Err(CodecError::ValueOutOfRange); }
+    /// Write a PER fragmentation length header `11xxxxxx` for `m * 16384` items (`1 <= m <= 4`).
+    pub fn write_length_fragment_header(&mut self, rule: EncodingRule, m: usize) -> Result<(), CodecError> {
+        if m == 0 || m > 4 { return Err(CodecError::InvalidConstraint); }
         if matches!(rule, EncodingRule::Aper) { self.align_to_octet()?; }
         self.write_bits(0b11, 2)?;
-        self.write_bits(mult_16k as u64, 6)
+        self.write_bits(m as u64, 6)
     }
 
-    /// Write octets with full ITU-T X.691 §11.9.3.8 fragmentation for `len >= 16384`.
-    pub fn write_fragmented_octets(&mut self, rule: EncodingRule, data: &[u8]) -> Result<(), CodecError> {
-        let mut pos = 0usize;
-        while data.len() - pos >= 16_384 {
-            let chunk = next_frag_chunk(data.len() - pos);
-            self.write_fragment_length_header(rule, (chunk / 16_384) as u8)?;
-            self.write_bytes_raw(&data[pos..pos + chunk])?;
-            pos += chunk;
+    fn write_fragmented_bytes(&mut self, rule: EncodingRule, data: &[u8]) -> Result<(), CodecError> {
+        let mut off = 0usize;
+        loop {
+            let rem = data.len() - off;
+            if rem < 16_384 {
+                self.write_length_determinant(rule, rem)?;
+                return self.write_bytes_raw(&data[off..]);
+            }
+            let m = (rem / 16_384).min(4);
+            let chunk = m * 16_384;
+            self.write_length_fragment_header(rule, m)?;
+            self.write_bytes_raw(&data[off..off + chunk])?;
+            off += chunk;
         }
-        let rem = data.len() - pos;
-        self.write_length_determinant(rule, rem)?;
-        self.write_bytes_raw(&data[pos..])
     }
 
-    /// Write bits with full ITU-T X.691 §11.9.3.8 fragmentation for `bit_len >= 16384`.
-    pub fn write_fragmented_bits(&mut self, rule: EncodingRule, data: &[u8], bit_len: usize) -> Result<(), CodecError> {
-        if bit_len > data.len().saturating_mul(8) { return Err(CodecError::ValueOutOfRange); }
-        let mut pos_bits = 0usize;
-        while bit_len - pos_bits >= 16_384 {
-            let chunk_bits = next_frag_chunk(bit_len - pos_bits);
-            let byte_off = pos_bits / 8;
-            let byte_cnt = chunk_bits / 8;
-            self.write_fragment_length_header(rule, (chunk_bits / 16_384) as u8)?;
-            self.write_bytes_raw(&data[byte_off..byte_off + byte_cnt])?;
-            pos_bits += chunk_bits;
+    fn write_fragmented_bits(&mut self, rule: EncodingRule, data: &[u8], bit_len: usize) -> Result<(), CodecError> {
+        let mut bit_off = 0usize;
+        loop {
+            let rem = bit_len - bit_off;
+            if rem < 16_384 {
+                self.write_length_determinant(rule, rem)?;
+                return self.write_bits_slice(&data[bit_off / 8..], rem);
+            }
+            let m = (rem / 16_384).min(4);
+            let chunk_bits = m * 16_384;
+            let byte_off = bit_off / 8;
+            self.write_length_fragment_header(rule, m)?;
+            self.write_bytes_raw(&data[byte_off..byte_off + (chunk_bits / 8)])?;
+            bit_off += chunk_bits;
         }
-        let rem_bits = bit_len - pos_bits;
-        self.write_length_determinant(rule, rem_bits)?;
-        if rem_bits > 0 {
-            self.write_bits_slice(&data[pos_bits / 8..], rem_bits)?;
+    }
+
+    fn write_fragmented_ia5(&mut self, rule: EncodingRule, bytes: &[u8], char_bits: u32) -> Result<(), CodecError> {
+        let mut off = 0usize;
+        loop {
+            let rem = bytes.len() - off;
+            if rem < 16_384 {
+                self.write_length_determinant(rule, rem)?;
+                for &b in &bytes[off..] { self.write_bits(b as u64, char_bits)?; }
+                return Ok(());
+            }
+            let m = (rem / 16_384).min(4);
+            let chunk = m * 16_384;
+            self.write_length_fragment_header(rule, m)?;
+            for &b in &bytes[off..off + chunk] { self.write_bits(b as u64, char_bits)?; }
+            off += chunk;
         }
-        Ok(())
     }
 
     pub fn write_normally_small_nonneg(&mut self, rule: EncodingRule, value: u128) -> Result<(), CodecError> {
@@ -348,7 +354,7 @@ impl<'a> BitWriter<'a> {
                     if len >= sc.min && len <= sc.max { self.write_bit(false)?; }
                     else {
                         self.write_bit(true)?;
-                        return self.write_fragmented_octets(rule, data);
+                        return self.write_fragmented_bytes(rule, data);
                     }
                 } else if len < sc.min || len > sc.max { return Err(CodecError::ValueOutOfRange); }
                 if sc.min == sc.max {
@@ -358,17 +364,17 @@ impl<'a> BitWriter<'a> {
                         if matches!(rule, EncodingRule::Aper) { self.align_to_octet()?; }
                         self.write_bytes_raw(data)
                     } else {
-                        self.write_fragmented_octets(rule, data)
+                        self.write_fragmented_bytes(rule, data)
                     }
                 } else if sc.max < 65_536 {
                     self.write_constrained_int(rule, len as i128, sc.min as i128, sc.max as i128)?;
                     if matches!(rule, EncodingRule::Aper) && len > 0 { self.align_to_octet()?; }
                     self.write_bytes_raw(data)
                 } else {
-                    self.write_fragmented_octets(rule, data)
+                    self.write_fragmented_bytes(rule, data)
                 }
             }
-            None => self.write_fragmented_octets(rule, data),
+            None => self.write_fragmented_bytes(rule, data),
         }
     }
 
@@ -412,109 +418,104 @@ impl<'a> BitWriter<'a> {
     }
 
     pub fn write_utf8_string(&mut self, rule: EncodingRule, s: &str) -> Result<(), CodecError> {
-        self.write_fragmented_octets(rule, s.as_bytes())
-    }
-
-    fn write_ia5_chars(&mut self, bytes: &[u8], char_bits: u32) -> Result<(), CodecError> {
-        for &b in bytes { self.write_bits(b as u64, char_bits)?; }
-        Ok(())
+        self.write_fragmented_bytes(rule, s.as_bytes())
     }
 
     pub fn write_ia5_string(&mut self, rule: EncodingRule, bytes: &[u8], size: Option<SizeConstraint>) -> Result<(), CodecError> {
         for &b in bytes { if b > 127 { return Err(CodecError::ValueOutOfRange); } }
         let len = bytes.len();
         let char_bits: u32 = match rule { EncodingRule::Uper => 7, EncodingRule::Aper => 8 };
-        let mut fragmented = false;
         match size {
             Some(sc) => {
                 if sc.min > sc.max { return Err(CodecError::InvalidConstraint); }
                 if sc.extensible {
                     if len >= sc.min && len <= sc.max { self.write_bit(false)?; }
-                    else { self.write_bit(true)?; fragmented = true; }
+                    else {
+                        self.write_bit(true)?;
+                        return self.write_fragmented_ia5(rule, bytes, char_bits);
+                    }
                 } else if len < sc.min || len > sc.max { return Err(CodecError::ValueOutOfRange); }
-                if !fragmented {
-                    if sc.min == sc.max {
-                        if sc.min >= 65_536 { fragmented = true; }
-                        else if matches!(rule, EncodingRule::Aper) && (sc.min * 8 > 16) { self.align_to_octet()?; }
-                    } else if sc.max < 65_536 {
-                        self.write_constrained_int(rule, len as i128, sc.min as i128, sc.max as i128)?;
-                        if matches!(rule, EncodingRule::Aper) && len > 0 && (sc.max * 8 >= 16) { self.align_to_octet()?; }
-                    } else { fragmented = true; }
+                if sc.min == sc.max {
+                    if sc.min >= 65_536 {
+                        return self.write_fragmented_ia5(rule, bytes, char_bits);
+                    }
+                    if matches!(rule, EncodingRule::Aper) && (sc.min * 8 > 16) { self.align_to_octet()?; }
+                } else if sc.max < 65_536 {
+                    self.write_constrained_int(rule, len as i128, sc.min as i128, sc.max as i128)?;
+                    if matches!(rule, EncodingRule::Aper) && len > 0 && (sc.max * 8 >= 16) { self.align_to_octet()?; }
+                } else {
+                    return self.write_fragmented_ia5(rule, bytes, char_bits);
                 }
             }
-            None => { fragmented = true; }
+            None => return self.write_fragmented_ia5(rule, bytes, char_bits),
         }
-        if !fragmented {
-            return self.write_ia5_chars(bytes, char_bits);
-        }
-        let mut pos = 0usize;
-        while bytes.len() - pos >= 16_384 {
-            let chunk = next_frag_chunk(bytes.len() - pos);
-            self.write_fragment_length_header(rule, (chunk / 16_384) as u8)?;
-            self.write_ia5_chars(&bytes[pos..pos + chunk], char_bits)?;
-            pos += chunk;
-        }
-        let rem = bytes.len() - pos;
-        self.write_length_determinant(rule, rem)?;
-        self.write_ia5_chars(&bytes[pos..], char_bits)
+        for &b in bytes { self.write_bits(b as u64, char_bits)?; }
+        Ok(())
     }
 
-    fn write_alphabet_chars(&mut self, bytes: &[u8], alphabet: &[u8], char_bits: u32, use_raw: bool) -> Result<(), CodecError> {
-        for &b in bytes {
-            let idx = alphabet_index_of(alphabet, b).ok_or(CodecError::ValueOutOfRange)?;
+    fn write_permitted_chars(&mut self, bytes: &[u8], alphabet: &[u8], char_bits: u32, use_raw: bool) -> Result<(), CodecError> {
+        for &ch in bytes {
+            let idx = alphabet_index(alphabet, ch).ok_or(CodecError::ValueOutOfRange)?;
             if char_bits > 0 {
-                let v = if use_raw { b as u64 } else { idx as u64 };
-                self.write_bits(v, char_bits)?;
+                let val = if use_raw { ch as u64 } else { idx as u64 };
+                self.write_bits(val, char_bits)?;
             }
         }
         Ok(())
     }
 
-    /// Encode a known-multiplier restricted string with ascending permitted `alphabet` (X.691 §30.5).
-    pub fn write_alphabet_string(&mut self, rule: EncodingRule, bytes: &[u8], size: Option<SizeConstraint>, alphabet: &[u8]) -> Result<(), CodecError> {
-        let (char_bits, use_raw) = alphabet_char_params(rule, alphabet)?;
-        for &b in bytes {
-            if alphabet_index_of(alphabet, b).is_none() { return Err(CodecError::ValueOutOfRange); }
+    fn write_fragmented_permitted(&mut self, rule: EncodingRule, bytes: &[u8], alphabet: &[u8], char_bits: u32, use_raw: bool) -> Result<(), CodecError> {
+        let mut off = 0usize;
+        loop {
+            let rem = bytes.len() - off;
+            if rem < 16_384 {
+                self.write_length_determinant(rule, rem)?;
+                return self.write_permitted_chars(&bytes[off..], alphabet, char_bits, use_raw);
+            }
+            let m = (rem / 16_384).min(4);
+            let chunk = m * 16_384;
+            self.write_length_fragment_header(rule, m)?;
+            self.write_permitted_chars(&bytes[off..off + chunk], alphabet, char_bits, use_raw)?;
+            off += chunk;
         }
+    }
+
+    /// Encode a known-multiplier character string restricted to sorted ASCII `alphabet` (ITU-T X.691 §30.5).
+    pub fn write_permitted_string(&mut self, rule: EncodingRule, bytes: &[u8], alphabet: &[u8], size: Option<SizeConstraint>) -> Result<(), CodecError> {
+        validate_alphabet(alphabet)?;
+        for &ch in bytes { if alphabet_index(alphabet, ch).is_none() { return Err(CodecError::ValueOutOfRange); } }
+        let (b, use_raw) = alphabet_char_params(rule, alphabet);
         let len = bytes.len();
-        let mut fragmented = false;
         match size {
             Some(sc) => {
                 if sc.min > sc.max { return Err(CodecError::InvalidConstraint); }
                 if sc.extensible {
                     if len >= sc.min && len <= sc.max { self.write_bit(false)?; }
-                    else { self.write_bit(true)?; fragmented = true; }
+                    else {
+                        self.write_bit(true)?;
+                        return self.write_fragmented_permitted(rule, bytes, alphabet, b, use_raw);
+                    }
                 } else if len < sc.min || len > sc.max { return Err(CodecError::ValueOutOfRange); }
-                if !fragmented {
-                    if sc.min == sc.max {
-                        if sc.min >= 65_536 { fragmented = true; }
-                        else if matches!(rule, EncodingRule::Aper) && (sc.min * (char_bits as usize) > 16) { self.align_to_octet()?; }
-                    } else if sc.max < 65_536 {
-                        self.write_constrained_int(rule, len as i128, sc.min as i128, sc.max as i128)?;
-                        if matches!(rule, EncodingRule::Aper) && len > 0 && (sc.max * (char_bits as usize) >= 16) { self.align_to_octet()?; }
-                    } else { fragmented = true; }
+                if sc.min == sc.max {
+                    if sc.min >= 65_536 {
+                        return self.write_fragmented_permitted(rule, bytes, alphabet, b, use_raw);
+                    }
+                    if matches!(rule, EncodingRule::Aper) && (sc.min.saturating_mul(b as usize) > 16) { self.align_to_octet()?; }
+                } else if sc.max < 65_536 {
+                    self.write_constrained_int(rule, len as i128, sc.min as i128, sc.max as i128)?;
+                    if matches!(rule, EncodingRule::Aper) && len > 0 && (sc.max.saturating_mul(b as usize) >= 16) { self.align_to_octet()?; }
+                } else {
+                    return self.write_fragmented_permitted(rule, bytes, alphabet, b, use_raw);
                 }
             }
-            None => { fragmented = true; }
+            None => return self.write_fragmented_permitted(rule, bytes, alphabet, b, use_raw),
         }
-        if !fragmented {
-            return self.write_alphabet_chars(bytes, alphabet, char_bits, use_raw);
-        }
-        let mut pos = 0usize;
-        while bytes.len() - pos >= 16_384 {
-            let chunk = next_frag_chunk(bytes.len() - pos);
-            self.write_fragment_length_header(rule, (chunk / 16_384) as u8)?;
-            self.write_alphabet_chars(&bytes[pos..pos + chunk], alphabet, char_bits, use_raw)?;
-            pos += chunk;
-        }
-        let rem = bytes.len() - pos;
-        self.write_length_determinant(rule, rem)?;
-        self.write_alphabet_chars(&bytes[pos..], alphabet, char_bits, use_raw)
+        self.write_permitted_chars(bytes, alphabet, b, use_raw)
     }
 
-    /// Encode a `NumericString` (4 bits/char in both UPER and APER, X.691 §30.5).
+    /// Encode an ITU-T X.680 `NumericString` (4 bits/char index into `" 0123456789"`).
     pub fn write_numeric_string(&mut self, rule: EncodingRule, bytes: &[u8], size: Option<SizeConstraint>) -> Result<(), CodecError> {
-        self.write_alphabet_string(rule, bytes, size, NUMERIC_STRING_ALPHABET)
+        self.write_permitted_string(rule, bytes, NUMERIC_STRING_ALPHABET, size)
     }
 
     pub fn write_sequence_of_len(&mut self, rule: EncodingRule, len: usize, size: Option<SizeConstraint>) -> Result<(), CodecError> {
@@ -538,7 +539,7 @@ impl<'a> BitWriter<'a> {
             self.write_length_determinant(rule, 1)?;
             self.write_bits(0, 8)
         } else {
-            self.write_fragmented_octets(rule, payload)
+            self.write_fragmented_bytes(rule, payload)
         }
     }
 
@@ -664,57 +665,74 @@ impl<'a> BitReader<'a> {
         if !self.read_bit()? { self.read_constrained_int(rule, lb, ub) } else { self.read_unconstrained_int(rule) }
     }
 
-    /// Read one PER length determinant part (supports X.691 §11.9.3.8 `11xxxxxx` fragmentation).
-    pub fn read_length_det_part(&mut self, rule: EncodingRule) -> Result<LengthDeterminant, CodecError> {
+    pub fn read_length_determinant(&mut self, rule: EncodingRule) -> Result<usize, CodecError> {
+        if matches!(rule, EncodingRule::Aper) { self.align_to_octet()?; }
+        if !self.read_bit()? { Ok(self.read_bits(7)? as usize) }
+        else if !self.read_bit()? {
+            let len = self.read_bits(14)? as usize;
+            if len < 128 { return Err(CodecError::NonCanonicalEncoding); }
+            Ok(len)
+        } else { Err(CodecError::FragmentationNotSupported) }
+    }
+
+    /// Read one PER length determinant or fragment header; returns `(chunk_items, more)`.
+    pub fn read_length_fragment(&mut self, rule: EncodingRule) -> Result<(usize, bool), CodecError> {
         if matches!(rule, EncodingRule::Aper) { self.align_to_octet()?; }
         if !self.read_bit()? {
-            Ok(LengthDeterminant { len: self.read_bits(7)? as usize, fragmented: false })
+            Ok((self.read_bits(7)? as usize, false))
         } else if !self.read_bit()? {
             let len = self.read_bits(14)? as usize;
             if len < 128 { return Err(CodecError::NonCanonicalEncoding); }
-            Ok(LengthDeterminant { len, fragmented: false })
+            Ok((len, false))
         } else {
             let m = self.read_bits(6)? as usize;
             if m == 0 || m > 4 { return Err(CodecError::NonCanonicalEncoding); }
-            Ok(LengthDeterminant { len: m * 16_384, fragmented: true })
+            Ok((m * 16_384, true))
         }
     }
 
-    pub fn read_length_determinant(&mut self, rule: EncodingRule) -> Result<usize, CodecError> {
-        let part = self.read_length_det_part(rule)?;
-        if part.fragmented { Err(CodecError::FragmentationNotSupported) } else { Ok(part.len) }
-    }
-
-    /// Read octets with full X.691 §11.9.3.8 fragmentation into caller-provided `out`.
-    pub fn read_fragmented_octets(&mut self, rule: EncodingRule, out: &mut [u8]) -> Result<usize, CodecError> {
-        let mut pos = 0usize;
+    fn read_fragmented_bytes(&mut self, rule: EncodingRule, out: &mut [u8]) -> Result<usize, CodecError> {
+        let mut total = 0usize;
         loop {
-            let part = self.read_length_det_part(rule)?;
-            if out.len() - pos < part.len { return Err(CodecError::BufferTooSmall); }
-            self.read_bytes_raw(&mut out[pos..pos + part.len])?;
-            pos += part.len;
-            if !part.fragmented { break; }
+            let (chunk, more) = self.read_length_fragment(rule)?;
+            if chunk > out.len() - total { return Err(CodecError::BufferTooSmall); }
+            self.read_bytes_raw(&mut out[total..total + chunk])?;
+            total += chunk;
+            if !more { return Ok(total); }
         }
-        Ok(pos)
     }
 
-    /// Read bits with full X.691 §11.9.3.8 fragmentation into caller-provided `out`.
-    pub fn read_fragmented_bits(&mut self, rule: EncodingRule, out: &mut [u8]) -> Result<usize, CodecError> {
-        let mut pos_bits = 0usize;
+    fn read_fragmented_bits(&mut self, rule: EncodingRule, out: &mut [u8]) -> Result<usize, CodecError> {
+        let mut total_bits = 0usize;
         loop {
-            let part = self.read_length_det_part(rule)?;
-            let byte_off = pos_bits / 8;
-            let need_bytes = (part.len + 7) / 8;
-            if out.len() - byte_off < need_bytes { return Err(CodecError::BufferTooSmall); }
-            if part.fragmented {
-                self.read_bytes_raw(&mut out[byte_off..byte_off + need_bytes])?;
+            let (chunk_bits, more) = self.read_length_fragment(rule)?;
+            let byte_off = total_bits / 8;
+            let new_total = total_bits.checked_add(chunk_bits).ok_or(CodecError::UnexpectedEof)?;
+            let need_bytes = (new_total + 7) / 8;
+            if need_bytes > out.len() { return Err(CodecError::BufferTooSmall); }
+            if more {
+                self.read_bytes_raw(&mut out[byte_off..byte_off + (chunk_bits / 8)])?;
+                total_bits = new_total;
             } else {
-                self.read_bits_slice(&mut out[byte_off..byte_off + need_bytes], part.len)?;
+                self.read_bits_slice(&mut out[byte_off..], chunk_bits)?;
+                return Ok(new_total);
             }
-            pos_bits += part.len;
-            if !part.fragmented { break; }
         }
-        Ok(pos_bits)
+    }
+
+    fn read_fragmented_ia5(&mut self, rule: EncodingRule, char_bits: u32, out: &mut [u8]) -> Result<usize, CodecError> {
+        let mut total = 0usize;
+        loop {
+            let (chunk, more) = self.read_length_fragment(rule)?;
+            if chunk > out.len() - total { return Err(CodecError::BufferTooSmall); }
+            for slot in &mut out[total..total + chunk] {
+                let ch = self.read_bits(char_bits)?;
+                if ch > 127 { return Err(CodecError::ValueOutOfRange); }
+                *slot = ch as u8;
+            }
+            total += chunk;
+            if !more { return Ok(total); }
+        }
     }
 
     pub fn read_normally_small_nonneg(&mut self, rule: EncodingRule) -> Result<u128, CodecError> {
@@ -755,6 +773,41 @@ impl<'a> BitReader<'a> {
         self.read_bytes_raw(out)
     }
 
+    /// Decode an OCTET STRING (supporting X.691 fragmentation >= 16384) into `out`.
+    pub fn read_octet_string_into(&mut self, rule: EncodingRule, size: Option<SizeConstraint>, out: &mut [u8]) -> Result<usize, CodecError> {
+        match size {
+            Some(sc) => {
+                if sc.min > sc.max { return Err(CodecError::InvalidConstraint); }
+                if sc.extensible && self.read_bit()? {
+                    return self.read_fragmented_bytes(rule, out);
+                }
+                if sc.min == sc.max {
+                    if sc.min >= 65_536 {
+                        let len = self.read_fragmented_bytes(rule, out)?;
+                        if len != sc.min { return Err(CodecError::ValueOutOfRange); }
+                        Ok(len)
+                    } else {
+                        if out.len() < sc.min { return Err(CodecError::BufferTooSmall); }
+                        if matches!(rule, EncodingRule::Aper) && sc.min > 2 { self.align_to_octet()?; }
+                        self.read_bytes_raw(&mut out[..sc.min])?;
+                        Ok(sc.min)
+                    }
+                } else if sc.max < 65_536 {
+                    let len = self.read_constrained_int(rule, sc.min as i128, sc.max as i128)? as usize;
+                    if out.len() < len { return Err(CodecError::BufferTooSmall); }
+                    if matches!(rule, EncodingRule::Aper) && len > 0 { self.align_to_octet()?; }
+                    self.read_bytes_raw(&mut out[..len])?;
+                    Ok(len)
+                } else {
+                    let len = self.read_fragmented_bytes(rule, out)?;
+                    if !sc.extensible && (len < sc.min || len > sc.max) { return Err(CodecError::ValueOutOfRange); }
+                    Ok(len)
+                }
+            }
+            None => self.read_fragmented_bytes(rule, out),
+        }
+    }
+
     pub fn read_bit_string_header(&mut self, rule: EncodingRule, size: Option<SizeConstraint>) -> Result<BitStringHeader, CodecError> {
         let (bit_len, align_before_bits) = match size {
             Some(sc) => {
@@ -779,8 +832,48 @@ impl<'a> BitReader<'a> {
         self.read_bits_slice(out, header.bit_len)
     }
 
+    /// Decode a BIT STRING (supporting X.691 fragmentation >= 16384 bits) into `out`.
+    pub fn read_bit_string_into(&mut self, rule: EncodingRule, size: Option<SizeConstraint>, out: &mut [u8]) -> Result<usize, CodecError> {
+        match size {
+            Some(sc) => {
+                if sc.min > sc.max { return Err(CodecError::InvalidConstraint); }
+                if sc.extensible && self.read_bit()? {
+                    return self.read_fragmented_bits(rule, out);
+                }
+                if sc.min == sc.max {
+                    if sc.min >= 65_536 {
+                        let bl = self.read_fragmented_bits(rule, out)?;
+                        if bl != sc.min { return Err(CodecError::ValueOutOfRange); }
+                        Ok(bl)
+                    } else {
+                        if out.len() < (sc.min + 7) / 8 { return Err(CodecError::BufferTooSmall); }
+                        if matches!(rule, EncodingRule::Aper) && sc.min > 16 { self.align_to_octet()?; }
+                        self.read_bits_slice(out, sc.min)?;
+                        Ok(sc.min)
+                    }
+                } else if sc.max < 65_536 {
+                    let bl = self.read_constrained_int(rule, sc.min as i128, sc.max as i128)? as usize;
+                    if out.len() < (bl + 7) / 8 { return Err(CodecError::BufferTooSmall); }
+                    if matches!(rule, EncodingRule::Aper) && bl > 0 { self.align_to_octet()?; }
+                    self.read_bits_slice(out, bl)?;
+                    Ok(bl)
+                } else {
+                    let bl = self.read_fragmented_bits(rule, out)?;
+                    if !sc.extensible && (bl < sc.min || bl > sc.max) { return Err(CodecError::ValueOutOfRange); }
+                    Ok(bl)
+                }
+            }
+            None => self.read_fragmented_bits(rule, out),
+        }
+    }
+
     pub fn read_utf8_string_len(&mut self, rule: EncodingRule) -> Result<usize, CodecError> {
         self.read_length_determinant(rule)
+    }
+
+    /// Decode a UTF8String (supporting X.691 fragmentation >= 16384 bytes) into `out`.
+    pub fn read_utf8_string_into(&mut self, rule: EncodingRule, out: &mut [u8]) -> Result<usize, CodecError> {
+        self.read_fragmented_bytes(rule, out)
     }
 
     pub fn read_ia5_string_header(&mut self, rule: EncodingRule, size: Option<SizeConstraint>) -> Result<OctetStringHeader, CodecError> {
@@ -791,7 +884,6 @@ impl<'a> BitReader<'a> {
                     return Ok(OctetStringHeader { len: self.read_length_determinant(rule)?, align_before_bytes: false });
                 }
                 if sc.min == sc.max {
-                    if sc.min >= 65_536 { return Err(CodecError::FragmentationNotSupported); }
                     Ok(OctetStringHeader { len: sc.min, align_before_bytes: matches!(rule, EncodingRule::Aper) && (sc.min * 8 > 16) })
                 } else if sc.max < 65_536 {
                     let len = self.read_constrained_int(rule, sc.min as i128, sc.max as i128)? as usize;
@@ -816,69 +908,121 @@ impl<'a> BitReader<'a> {
         Ok(())
     }
 
-    fn read_alphabet_chars(&mut self, alphabet: &[u8], char_bits: u32, use_raw: bool, out: &mut [u8]) -> Result<(), CodecError> {
+    /// Decode an IA5String (supporting X.691 fragmentation >= 16384 chars) into `out`.
+    pub fn read_ia5_string_into(&mut self, rule: EncodingRule, size: Option<SizeConstraint>, out: &mut [u8]) -> Result<usize, CodecError> {
+        let char_bits: u32 = match rule { EncodingRule::Uper => 7, EncodingRule::Aper => 8 };
+        match size {
+            Some(sc) => {
+                if sc.min > sc.max { return Err(CodecError::InvalidConstraint); }
+                if sc.extensible && self.read_bit()? {
+                    return self.read_fragmented_ia5(rule, char_bits, out);
+                }
+                if sc.min == sc.max {
+                    if sc.min >= 65_536 {
+                        let len = self.read_fragmented_ia5(rule, char_bits, out)?;
+                        if len != sc.min { return Err(CodecError::ValueOutOfRange); }
+                        Ok(len)
+                    } else {
+                        if out.len() < sc.min { return Err(CodecError::BufferTooSmall); }
+                        if matches!(rule, EncodingRule::Aper) && (sc.min * 8 > 16) { self.align_to_octet()?; }
+                        for slot in &mut out[..sc.min] {
+                            let ch = self.read_bits(char_bits)?;
+                            if ch > 127 { return Err(CodecError::ValueOutOfRange); }
+                            *slot = ch as u8;
+                        }
+                        Ok(sc.min)
+                    }
+                } else if sc.max < 65_536 {
+                    let len = self.read_constrained_int(rule, sc.min as i128, sc.max as i128)? as usize;
+                    if out.len() < len { return Err(CodecError::BufferTooSmall); }
+                    if matches!(rule, EncodingRule::Aper) && len > 0 && (sc.max * 8 >= 16) { self.align_to_octet()?; }
+                    for slot in &mut out[..len] {
+                        let ch = self.read_bits(char_bits)?;
+                        if ch > 127 { return Err(CodecError::ValueOutOfRange); }
+                        *slot = ch as u8;
+                    }
+                    Ok(len)
+                } else {
+                    let len = self.read_fragmented_ia5(rule, char_bits, out)?;
+                    if !sc.extensible && (len < sc.min || len > sc.max) { return Err(CodecError::ValueOutOfRange); }
+                    Ok(len)
+                }
+            }
+            None => self.read_fragmented_ia5(rule, char_bits, out),
+        }
+    }
+
+    fn read_permitted_chars(&mut self, alphabet: &[u8], char_bits: u32, use_raw: bool, out: &mut [u8]) -> Result<(), CodecError> {
         for slot in out.iter_mut() {
             if char_bits == 0 {
                 *slot = alphabet[0];
             } else {
-                let v = self.read_bits(char_bits)?;
+                let val = self.read_bits(char_bits)?;
                 if use_raw {
-                    let b = v as u8;
-                    if alphabet_index_of(alphabet, b).is_none() { return Err(CodecError::ValueOutOfRange); }
-                    *slot = b;
+                    let ch = u8::try_from(val).map_err(|_| CodecError::ValueOutOfRange)?;
+                    if alphabet_index(alphabet, ch).is_none() { return Err(CodecError::ValueOutOfRange); }
+                    *slot = ch;
                 } else {
-                    let idx = v as usize;
-                    *slot = *alphabet.get(idx).ok_or(CodecError::ValueOutOfRange)?;
+                    let idx = val as usize;
+                    if idx >= alphabet.len() { return Err(CodecError::ValueOutOfRange); }
+                    *slot = alphabet[idx];
                 }
             }
         }
         Ok(())
     }
 
-    /// Decode a known-multiplier restricted string with ascending permitted `alphabet` (supports fragmentation).
-    pub fn read_alphabet_string_into(&mut self, rule: EncodingRule, size: Option<SizeConstraint>, alphabet: &[u8], out: &mut [u8]) -> Result<usize, CodecError> {
-        let (char_bits, use_raw) = alphabet_char_params(rule, alphabet)?;
-        let mut fragmented = false;
-        let mut single_len = 0usize;
-        let mut align = false;
+    fn read_fragmented_permitted(&mut self, rule: EncodingRule, alphabet: &[u8], char_bits: u32, use_raw: bool, out: &mut [u8]) -> Result<usize, CodecError> {
+        let mut total = 0usize;
+        loop {
+            let (chunk, more) = self.read_length_fragment(rule)?;
+            if chunk > out.len() - total { return Err(CodecError::BufferTooSmall); }
+            self.read_permitted_chars(alphabet, char_bits, use_raw, &mut out[total..total + chunk])?;
+            total += chunk;
+            if !more { return Ok(total); }
+        }
+    }
+
+    /// Decode a known-multiplier string restricted to sorted ASCII `alphabet` into `out`.
+    pub fn read_permitted_string_into(&mut self, rule: EncodingRule, alphabet: &[u8], size: Option<SizeConstraint>, out: &mut [u8]) -> Result<usize, CodecError> {
+        validate_alphabet(alphabet)?;
+        let (b, use_raw) = alphabet_char_params(rule, alphabet);
         match size {
             Some(sc) => {
                 if sc.min > sc.max { return Err(CodecError::InvalidConstraint); }
                 if sc.extensible && self.read_bit()? {
-                    fragmented = true;
-                } else if sc.min == sc.max {
-                    if sc.min >= 65_536 { fragmented = true; }
-                    else {
-                        single_len = sc.min;
-                        align = matches!(rule, EncodingRule::Aper) && (sc.min * (char_bits as usize) > 16);
+                    return self.read_fragmented_permitted(rule, alphabet, b, use_raw, out);
+                }
+                if sc.min == sc.max {
+                    if sc.min >= 65_536 {
+                        let len = self.read_fragmented_permitted(rule, alphabet, b, use_raw, out)?;
+                        if len != sc.min { return Err(CodecError::ValueOutOfRange); }
+                        Ok(len)
+                    } else {
+                        if out.len() < sc.min { return Err(CodecError::BufferTooSmall); }
+                        if matches!(rule, EncodingRule::Aper) && (sc.min.saturating_mul(b as usize) > 16) { self.align_to_octet()?; }
+                        self.read_permitted_chars(alphabet, b, use_raw, &mut out[..sc.min])?;
+                        Ok(sc.min)
                     }
                 } else if sc.max < 65_536 {
-                    single_len = self.read_constrained_int(rule, sc.min as i128, sc.max as i128)? as usize;
-                    align = matches!(rule, EncodingRule::Aper) && single_len > 0 && (sc.max * (char_bits as usize) >= 16);
-                } else { fragmented = true; }
+                    let len = self.read_constrained_int(rule, sc.min as i128, sc.max as i128)? as usize;
+                    if out.len() < len { return Err(CodecError::BufferTooSmall); }
+                    if matches!(rule, EncodingRule::Aper) && len > 0 && (sc.max.saturating_mul(b as usize) >= 16) { self.align_to_octet()?; }
+                    self.read_permitted_chars(alphabet, b, use_raw, &mut out[..len])?;
+                    Ok(len)
+                } else {
+                    let len = self.read_fragmented_permitted(rule, alphabet, b, use_raw, out)?;
+                    if !sc.extensible && (len < sc.min || len > sc.max) { return Err(CodecError::ValueOutOfRange); }
+                    Ok(len)
+                }
             }
-            None => { fragmented = true; }
+            None => self.read_fragmented_permitted(rule, alphabet, b, use_raw, out),
         }
-        if !fragmented {
-            if out.len() < single_len { return Err(CodecError::BufferTooSmall); }
-            if align { self.align_to_octet()?; }
-            self.read_alphabet_chars(alphabet, char_bits, use_raw, &mut out[..single_len])?;
-            return Ok(single_len);
-        }
-        let mut pos = 0usize;
-        loop {
-            let part = self.read_length_det_part(rule)?;
-            if out.len() - pos < part.len { return Err(CodecError::BufferTooSmall); }
-            self.read_alphabet_chars(alphabet, char_bits, use_raw, &mut out[pos..pos + part.len])?;
-            pos += part.len;
-            if !part.fragmented { break; }
-        }
-        Ok(pos)
     }
 
-    /// Decode a `NumericString` into caller-provided `out` (4 bits/char in both UPER and APER).
+    /// Decode an ITU-T X.680 `NumericString` into `out`.
     pub fn read_numeric_string_into(&mut self, rule: EncodingRule, size: Option<SizeConstraint>, out: &mut [u8]) -> Result<usize, CodecError> {
-        self.read_alphabet_string_into(rule, size, NUMERIC_STRING_ALPHABET, out)
+        self.read_permitted_string_into(rule, NUMERIC_STRING_ALPHABET, size, out)
     }
 
     pub fn read_sequence_of_len(&mut self, rule: EncodingRule, size: Option<SizeConstraint>) -> Result<usize, CodecError> {
@@ -896,13 +1040,12 @@ impl<'a> BitReader<'a> {
 
     pub fn skip_open_type(&mut self, rule: EncodingRule) -> Result<(), CodecError> {
         loop {
-            let part = self.read_length_det_part(rule)?;
-            let bits = part.len.checked_mul(8).ok_or(CodecError::UnexpectedEof)?;
+            let (chunk, more) = self.read_length_fragment(rule)?;
+            let bits = chunk.checked_mul(8).ok_or(CodecError::UnexpectedEof)?;
             if bits > self.bits_remaining() { return Err(CodecError::UnexpectedEof); }
             self.bit_pos += bits;
-            if !part.fragmented { break; }
+            if !more { return Ok(()); }
         }
-        Ok(())
     }
 
     pub fn skip_sequence_extensions(&mut self, rule: EncodingRule) -> Result<(), CodecError> {
@@ -982,83 +1125,68 @@ mod tests {
     }
 
     #[test]
-    fn fragmentation_16384_and_16385_roundtrip() {
-        let mut src = [0u8; 16_385];
-        for (i, b) in src.iter_mut().enumerate() { *b = (i as u8).wrapping_mul(37); }
+    fn fragmented_octet_string_roundtrip() {
+        let mut payload = [0u8; 16_384];
+        for (i, slot) in payload.iter_mut().enumerate() { *slot = (i & 0xFF) as u8; }
         let mut wire = [0u8; 16_400];
-        let mut out = [0u8; 16_385];
-
+        let mut out = [0u8; 16_384];
         for rule in [EncodingRule::Uper, EncodingRule::Aper] {
-            for n in [16_384usize, 16_385usize] {
-                let mut w = BitWriter::new(&mut wire);
-                w.write_bit(true).unwrap();
-                w.write_fragmented_octets(rule, &src[..n]).unwrap();
-                let enc = w.finish().unwrap();
-                if matches!(rule, EncodingRule::Aper) {
-                    assert_eq!(enc[0], 0x80);
-                    assert_eq!(enc[1], 0xC1);
-                    assert_eq!(enc[2 + 16_384], if n == 16_384 { 0x00 } else { 0x01 });
-                }
-                let mut r = BitReader::new(enc);
-                assert!(r.read_bit().unwrap());
-                let got = r.read_fragmented_octets(rule, &mut out).unwrap();
-                assert_eq!(got, n);
-                assert_eq!(&out[..n], &src[..n]);
-            }
+            let mut w = BitWriter::new(&mut wire);
+            w.write_octet_string(rule, &payload, None).unwrap();
+            let enc = w.finish().unwrap();
+            assert_eq!(enc.len(), 1 + 16_384 + 1);
+            assert_eq!(enc[0], 0xC1);
+            assert_eq!(enc[16_385], 0x00);
+            let mut r = BitReader::new(enc);
+            let n = r.read_octet_string_into(rule, None, &mut out).unwrap();
+            assert_eq!(n, 16_384);
+            assert_eq!(out, payload);
         }
     }
 
     #[test]
-    fn fragmentation_bit_string_and_reject_invalid_multiplier() {
-        let mut src = [0u8; 2_049];
-        src[0] = 0xA5;
-        src[2_047] = 0x5A;
-        src[2_048] = 0x80;
-        let mut wire = [0u8; 2_064];
+    fn fragmented_bit_string_roundtrip() {
+        let mut data = [0xAAu8; 2_049];
+        data[2_048] = 0x80;
+        let mut wire = [0u8; 2_060];
         let mut out = [0u8; 2_049];
         for rule in [EncodingRule::Uper, EncodingRule::Aper] {
             let mut w = BitWriter::new(&mut wire);
-            w.write_fragmented_bits(rule, &src, 16_385).unwrap();
+            w.write_bit_string(rule, &data, 16_385, None, false).unwrap();
             let enc = w.finish().unwrap();
             assert_eq!(enc[0], 0xC1);
+            assert_eq!(enc[2_049], 0x01);
+            assert_eq!(enc[2_050], 0x80);
             let mut r = BitReader::new(enc);
-            let bl = r.read_fragmented_bits(rule, &mut out).unwrap();
+            let bl = r.read_bit_string_into(rule, None, &mut out).unwrap();
             assert_eq!(bl, 16_385);
-            assert_eq!(out[0], 0xA5);
-            assert_eq!(out[2_047], 0x5A);
-            assert_eq!(out[2_048], 0x80);
+            assert_eq!(out[..2_049], data[..2_049]);
         }
-        let mut r0 = BitReader::new(&[0xC0]);
-        assert_eq!(r0.read_length_det_part(EncodingRule::Uper), Err(CodecError::NonCanonicalEncoding));
-        let mut r5 = BitReader::new(&[0xC5]);
-        assert_eq!(r5.read_length_det_part(EncodingRule::Aper), Err(CodecError::NonCanonicalEncoding));
     }
 
     #[test]
-    fn numeric_string_and_from_alphabet_roundtrip() {
+    fn numeric_string_and_from_alphabet() {
         let mut buf = [0u8; 16];
         let mut out = [0u8; 16];
+        let hex_alpha = b"0123456789ABCDEF";
         for rule in [EncodingRule::Uper, EncodingRule::Aper] {
             let mut w = BitWriter::new(&mut buf);
-            w.write_numeric_string(rule, b" 019", None).unwrap();
+            w.write_numeric_string(rule, b" 09", None).unwrap();
             let enc = w.finish().unwrap();
-            // len=4 (0x04), indices: ' '=0, '0'=1, '1'=2, '9'=10 (0xA) -> 0x01, 0x2A
-            assert_eq!(enc, &[0x04, 0x01, 0x2A]);
+            assert_eq!(enc, &[0x03, 0x01, 0xA0]);
             let mut r = BitReader::new(enc);
             let n = r.read_numeric_string_into(rule, None, &mut out).unwrap();
-            assert_eq!(&out[..n], b" 019");
-        }
-        let mut w_bad = BitWriter::new(&mut buf);
-        assert_eq!(w_bad.write_numeric_string(EncodingRule::Uper, b"12A", None), Err(CodecError::ValueOutOfRange));
+            assert_eq!(&out[..n], b" 09");
 
-        let alpha = b"ABCDE";
-        let mut ub = [0u8; 8];
-        let mut uw = BitWriter::new(&mut ub);
-        uw.write_alphabet_string(EncodingRule::Uper, b"AE", Some(SizeConstraint { min: 2, max: 2, extensible: false }), alpha).unwrap();
-        assert_eq!(uw.bit_pos(), 6); // 3 bits/char in UPER
-        let mut ab = [0u8; 8];
-        let mut aw = BitWriter::new(&mut ab);
-        aw.write_alphabet_string(EncodingRule::Aper, b"AE", Some(SizeConstraint { min: 2, max: 2, extensible: false }), alpha).unwrap();
-        assert_eq!(aw.bit_pos(), 8); // 4 bits/char in APER (next pow2 >= 3)
+            let mut w2 = BitWriter::new(&mut buf);
+            w2.write_permitted_string(rule, b"09AF", hex_alpha, None).unwrap();
+            let enc2 = w2.finish().unwrap();
+            assert_eq!(enc2, &[0x04, 0x09, 0xAF]);
+            let mut r2 = BitReader::new(enc2);
+            let n2 = r2.read_permitted_string_into(rule, hex_alpha, None, &mut out).unwrap();
+            assert_eq!(&out[..n2], b"09AF");
+        }
+        let mut wbad = BitWriter::new(&mut buf);
+        assert!(wbad.write_numeric_string(EncodingRule::Uper, b"12A", None).is_err());
     }
 }

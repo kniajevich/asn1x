@@ -7,11 +7,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* ITU-T X.680 Table 8 permitted alphabet for NumericString (ascending ASCII). */
-static const uint8_t ASN1X_NUMERIC_ALPHABET[11] = {
-    0x20U, 0x30U, 0x31U, 0x32U, 0x33U, 0x34U, 0x35U, 0x36U, 0x37U, 0x38U, 0x39U
-};
-
 typedef enum {
     ASN1X_UPER = 0,
     ASN1X_APER = 1
@@ -40,11 +35,6 @@ typedef struct {
 
 typedef struct {
     size_t len;
-    bool fragmented;
-} asn1x_len_det_t;
-
-typedef struct {
-    size_t len;
     bool align_before_bytes;
 } asn1x_octet_header_t;
 
@@ -60,30 +50,29 @@ typedef struct {
     size_t bit_pos;
 } asn1x_bitreader_t;
 
+static const uint8_t ASN1X_NUMERIC_ALPHABET[11] = {
+    0x20U, 0x30U, 0x31U, 0x32U, 0x33U, 0x34U, 0x35U, 0x36U, 0x37U, 0x38U, 0x39U
+};
+
 static inline uint32_t asn1x_min_bits_u64(uint64_t range_m1) {
     uint32_t bits = 0U;
     while (range_m1 > 0U) { bits++; range_m1 >>= 1; }
     return bits;
 }
 
-static inline uint32_t asn1x_next_pow2_char_bits(uint32_t min_bits) {
-    if (min_bits == 0U) return 0U;
-    uint32_t p = 1U;
-    while (p < min_bits) p <<= 1;
-    return p;
+static inline uint32_t asn1x_aper_char_bits(uint32_t b_uper) {
+    if (b_uper == 0U) return 0U;
+    if (b_uper == 1U) return 1U;
+    if (b_uper == 2U) return 2U;
+    if (b_uper <= 4U) return 4U;
+    if (b_uper <= 8U) return 8U;
+    return 16U;
 }
 
 static inline uint32_t asn1x_min_octets_u64(uint64_t val) {
     uint32_t octets = 1U;
     while (val > 0xFFU) { octets++; val >>= 8; }
     return octets;
-}
-
-static inline size_t asn1x_next_frag_chunk(size_t rem) {
-    if (rem >= 65536U) return 65536U;
-    if (rem >= 49152U) return 49152U;
-    if (rem >= 32768U) return 32768U;
-    return 16384U;
 }
 
 static inline size_t asn1x_trim_trailing_zero_bits(const uint8_t *data, size_t bit_len, size_t min_len) {
@@ -96,21 +85,31 @@ static inline size_t asn1x_trim_trailing_zero_bits(const uint8_t *data, size_t b
     return len;
 }
 
+static inline bool asn1x_alphabet_valid(const uint8_t *alpha, size_t alpha_len) {
+    if (alpha_len == 0U) return false;
+    for (size_t i = 1U; i < alpha_len; i++) {
+        if (alpha[i - 1U] >= alpha[i]) return false;
+    }
+    return true;
+}
+
 static inline bool asn1x_alphabet_find(const uint8_t *alpha, size_t alpha_len, uint8_t ch, size_t *out_idx) {
-    for (size_t i = 0U; i < alpha_len; i++) {
-        if (alpha[i] == ch) { *out_idx = i; return true; }
+    size_t lo = 0U;
+    size_t hi = alpha_len;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2U;
+        if (alpha[mid] == ch) { *out_idx = mid; return true; }
+        if (alpha[mid] < ch) lo = mid + 1U; else hi = mid;
     }
     return false;
 }
 
-static inline asn1x_err_t asn1x_alphabet_params(asn1x_rule_t rule, const uint8_t *alpha, size_t alpha_len, uint32_t *out_bits, bool *out_raw) {
-    if (alpha_len == 0U) return ASN1X_ERR_INVALID_CONSTRAINT;
-    uint32_t b = asn1x_min_bits_u64((uint64_t)(alpha_len - 1U));
-    uint32_t cbits = (rule == ASN1X_UPER) ? b : asn1x_next_pow2_char_bits(b);
+static inline uint32_t asn1x_alphabet_bits(asn1x_rule_t rule, const uint8_t *alpha, size_t alpha_len, bool *out_use_raw) {
+    uint32_t b_uper = asn1x_min_bits_u64((uint64_t)(alpha_len - 1U));
+    uint32_t b = (rule == ASN1X_UPER) ? b_uper : asn1x_aper_char_bits(b_uper);
     uint32_t max_val = (uint32_t)alpha[alpha_len - 1U];
-    *out_bits = cbits;
-    *out_raw = (cbits > 0U && cbits < 32U && max_val < (1U << cbits));
-    return ASN1X_OK;
+    *out_use_raw = (b >= 16U) || (max_val < (1U << b));
+    return b;
 }
 
 static inline void asn1x_bw_init(asn1x_bitwriter_t *w, uint8_t *buf, size_t cap_bytes) {
@@ -289,101 +288,102 @@ static inline asn1x_err_t asn1x_write_length_determinant(asn1x_bitwriter_t *w, a
     return ASN1X_ERR_FRAG_UNSUPPORTED;
 }
 
-static inline asn1x_err_t asn1x_write_frag_len_header(asn1x_bitwriter_t *w, asn1x_rule_t rule, uint8_t mult_16k) {
-    if (mult_16k == 0U || mult_16k > 4U) return ASN1X_ERR_OUT_OF_RANGE;
+static inline asn1x_err_t asn1x_write_length_fragment_header(asn1x_bitwriter_t *w, asn1x_rule_t rule, size_t m) {
+    if (m == 0U || m > 4U) return ASN1X_ERR_INVALID_CONSTRAINT;
     if (rule == ASN1X_APER) { asn1x_err_t err = asn1x_align_write(w); if (err != ASN1X_OK) return err; }
     asn1x_err_t err = asn1x_write_bits_u64(w, 3U, 2U);
-    return (err != ASN1X_OK) ? err : asn1x_write_bits_u64(w, (uint64_t)mult_16k, 6U);
-}
-
-static inline asn1x_err_t asn1x_read_length_det_part(asn1x_bitreader_t *r, asn1x_rule_t rule, asn1x_len_det_t *out) {
-    if (rule == ASN1X_APER) { asn1x_err_t err = asn1x_align_read(r); if (err != ASN1X_OK) return err; }
-    bool b0 = false; asn1x_err_t err = asn1x_read_bit(r, &b0); if (err != ASN1X_OK) return err;
-    if (!b0) { uint64_t v = 0U; err = asn1x_read_bits_u64(r, 7U, &v); if (err == ASN1X_OK) { out->len = (size_t)v; out->fragmented = false; } return err; }
-    bool b1 = false; err = asn1x_read_bit(r, &b1); if (err != ASN1X_OK) return err;
-    if (!b1) { uint64_t v = 0U; err = asn1x_read_bits_u64(r, 14U, &v); if (err != ASN1X_OK) return err; if (v < 128U) return ASN1X_ERR_NON_CANONICAL; out->len = (size_t)v; out->fragmented = false; return ASN1X_OK; }
-    uint64_t m = 0U; err = asn1x_read_bits_u64(r, 6U, &m); if (err != ASN1X_OK) return err;
-    if (m == 0U || m > 4U) return ASN1X_ERR_NON_CANONICAL;
-    out->len = (size_t)m * 16384U; out->fragmented = true;
-    return ASN1X_OK;
+    return (err != ASN1X_OK) ? err : asn1x_write_bits_u64(w, (uint64_t)m, 6U);
 }
 
 static inline asn1x_err_t asn1x_read_length_determinant(asn1x_bitreader_t *r, asn1x_rule_t rule, size_t *out_len) {
-    asn1x_len_det_t part = { 0U, false };
-    asn1x_err_t err = asn1x_read_length_det_part(r, rule, &part);
-    if (err != ASN1X_OK) return err;
-    if (part.fragmented) return ASN1X_ERR_FRAG_UNSUPPORTED;
-    *out_len = part.len;
-    return ASN1X_OK;
+    if (rule == ASN1X_APER) { asn1x_err_t err = asn1x_align_read(r); if (err != ASN1X_OK) return err; }
+    bool b0 = false; asn1x_err_t err = asn1x_read_bit(r, &b0); if (err != ASN1X_OK) return err;
+    if (!b0) { uint64_t v = 0U; err = asn1x_read_bits_u64(r, 7U, &v); if (err == ASN1X_OK) *out_len = (size_t)v; return err; }
+    bool b1 = false; err = asn1x_read_bit(r, &b1); if (err != ASN1X_OK) return err;
+    if (!b1) { uint64_t v = 0U; err = asn1x_read_bits_u64(r, 14U, &v); if (err != ASN1X_OK) return err; if (v < 128U) return ASN1X_ERR_NON_CANONICAL; *out_len = (size_t)v; return ASN1X_OK; }
+    return ASN1X_ERR_FRAG_UNSUPPORTED;
 }
 
-static inline asn1x_err_t asn1x_write_fragmented_octets(asn1x_bitwriter_t *w, asn1x_rule_t rule, const uint8_t *data, size_t len) {
-    size_t pos = 0U;
-    while (len - pos >= 16384U) {
-        size_t chunk = asn1x_next_frag_chunk(len - pos);
-        asn1x_err_t err = asn1x_write_frag_len_header(w, rule, (uint8_t)(chunk / 16384U));
-        if (err != ASN1X_OK) return err;
-        err = asn1x_write_bytes_raw(w, &data[pos], chunk);
-        if (err != ASN1X_OK) return err;
-        pos += chunk;
-    }
-    size_t rem = len - pos;
-    asn1x_err_t err = asn1x_write_length_determinant(w, rule, rem);
-    return (err != ASN1X_OK) ? err : asn1x_write_bytes_raw(w, &data[pos], rem);
+static inline asn1x_err_t asn1x_read_length_fragment(asn1x_bitreader_t *r, asn1x_rule_t rule, size_t *out_chunk, bool *out_more) {
+    if (rule == ASN1X_APER) { asn1x_err_t err = asn1x_align_read(r); if (err != ASN1X_OK) return err; }
+    bool b0 = false; asn1x_err_t err = asn1x_read_bit(r, &b0); if (err != ASN1X_OK) return err;
+    if (!b0) { uint64_t v = 0U; err = asn1x_read_bits_u64(r, 7U, &v); if (err == ASN1X_OK) { *out_chunk = (size_t)v; *out_more = false; } return err; }
+    bool b1 = false; err = asn1x_read_bit(r, &b1); if (err != ASN1X_OK) return err;
+    if (!b1) { uint64_t v = 0U; err = asn1x_read_bits_u64(r, 14U, &v); if (err != ASN1X_OK) return err; if (v < 128U) return ASN1X_ERR_NON_CANONICAL; *out_chunk = (size_t)v; *out_more = false; return ASN1X_OK; }
+    uint64_t m = 0U; err = asn1x_read_bits_u64(r, 6U, &m); if (err != ASN1X_OK) return err;
+    if (m == 0U || m > 4U) return ASN1X_ERR_NON_CANONICAL;
+    *out_chunk = (size_t)m * 16384U; *out_more = true; return ASN1X_OK;
 }
 
-static inline asn1x_err_t asn1x_read_fragmented_octets(asn1x_bitreader_t *r, asn1x_rule_t rule, uint8_t *out, size_t cap, size_t *out_len) {
-    size_t pos = 0U;
+static inline asn1x_err_t asn1x_write_fragmented_bytes(asn1x_bitwriter_t *w, asn1x_rule_t rule, const uint8_t *data, size_t len) {
+    size_t off = 0U;
     for (;;) {
-        asn1x_len_det_t part = { 0U, false };
-        asn1x_err_t err = asn1x_read_length_det_part(r, rule, &part);
+        size_t rem = len - off;
+        if (rem < 16384U) {
+            asn1x_err_t err = asn1x_write_length_determinant(w, rule, rem);
+            return (err != ASN1X_OK) ? err : asn1x_write_bytes_raw(w, data + off, rem);
+        }
+        size_t m = rem / 16384U; if (m > 4U) m = 4U;
+        size_t chunk = m * 16384U;
+        asn1x_err_t err = asn1x_write_length_fragment_header(w, rule, m);
         if (err != ASN1X_OK) return err;
-        if (cap - pos < part.len) return ASN1X_ERR_BUF_TOO_SMALL;
-        err = asn1x_read_bytes_raw(r, &out[pos], part.len);
+        err = asn1x_write_bytes_raw(w, data + off, chunk);
         if (err != ASN1X_OK) return err;
-        pos += part.len;
-        if (!part.fragmented) break;
+        off += chunk;
     }
-    *out_len = pos;
-    return ASN1X_OK;
+}
+
+static inline asn1x_err_t asn1x_read_fragmented_bytes(asn1x_bitreader_t *r, asn1x_rule_t rule, uint8_t *out, size_t cap, size_t *out_len) {
+    size_t total = 0U;
+    for (;;) {
+        size_t chunk = 0U; bool more = false;
+        asn1x_err_t err = asn1x_read_length_fragment(r, rule, &chunk, &more);
+        if (err != ASN1X_OK) return err;
+        if (chunk > cap - total) return ASN1X_ERR_BUF_TOO_SMALL;
+        err = asn1x_read_bytes_raw(r, out + total, chunk);
+        if (err != ASN1X_OK) return err;
+        total += chunk;
+        if (!more) { *out_len = total; return ASN1X_OK; }
+    }
 }
 
 static inline asn1x_err_t asn1x_write_fragmented_bits(asn1x_bitwriter_t *w, asn1x_rule_t rule, const uint8_t *data, size_t bit_len) {
-    size_t pos_bits = 0U;
-    while (bit_len - pos_bits >= 16384U) {
-        size_t chunk_bits = asn1x_next_frag_chunk(bit_len - pos_bits);
-        asn1x_err_t err = asn1x_write_frag_len_header(w, rule, (uint8_t)(chunk_bits / 16384U));
+    size_t bit_off = 0U;
+    for (;;) {
+        size_t rem = bit_len - bit_off;
+        if (rem < 16384U) {
+            asn1x_err_t err = asn1x_write_length_determinant(w, rule, rem);
+            return (err != ASN1X_OK) ? err : asn1x_write_bits_slice(w, data + (bit_off / 8U), rem);
+        }
+        size_t m = rem / 16384U; if (m > 4U) m = 4U;
+        size_t chunk_bits = m * 16384U;
+        asn1x_err_t err = asn1x_write_length_fragment_header(w, rule, m);
         if (err != ASN1X_OK) return err;
-        err = asn1x_write_bytes_raw(w, &data[pos_bits / 8U], chunk_bits / 8U);
+        err = asn1x_write_bytes_raw(w, data + (bit_off / 8U), chunk_bits / 8U);
         if (err != ASN1X_OK) return err;
-        pos_bits += chunk_bits;
+        bit_off += chunk_bits;
     }
-    size_t rem_bits = bit_len - pos_bits;
-    asn1x_err_t err = asn1x_write_length_determinant(w, rule, rem_bits);
-    if (err != ASN1X_OK || rem_bits == 0U) return err;
-    return asn1x_write_bits_slice(w, &data[pos_bits / 8U], rem_bits);
 }
 
 static inline asn1x_err_t asn1x_read_fragmented_bits(asn1x_bitreader_t *r, asn1x_rule_t rule, uint8_t *out, size_t cap_bytes, size_t *out_bit_len) {
-    size_t pos_bits = 0U;
+    size_t total_bits = 0U;
     for (;;) {
-        asn1x_len_det_t part = { 0U, false };
-        asn1x_err_t err = asn1x_read_length_det_part(r, rule, &part);
+        size_t chunk_bits = 0U; bool more = false;
+        asn1x_err_t err = asn1x_read_length_fragment(r, rule, &chunk_bits, &more);
         if (err != ASN1X_OK) return err;
-        size_t byte_off = pos_bits / 8U;
-        size_t need_bytes = (part.len + 7U) / 8U;
-        if (cap_bytes - byte_off < need_bytes) return ASN1X_ERR_BUF_TOO_SMALL;
-        if (part.fragmented) {
-            err = asn1x_read_bytes_raw(r, &out[byte_off], need_bytes);
+        size_t byte_off = total_bits / 8U;
+        if (more) {
+            size_t chunk_bytes = chunk_bits / 8U;
+            if (chunk_bytes > cap_bytes - byte_off) return ASN1X_ERR_BUF_TOO_SMALL;
+            err = asn1x_read_bytes_raw(r, out + byte_off, chunk_bytes);
+            if (err != ASN1X_OK) return err;
+            total_bits += chunk_bits;
         } else {
-            err = asn1x_read_bits_slice(r, &out[byte_off], cap_bytes - byte_off, part.len);
+            err = asn1x_read_bits_slice(r, out + byte_off, cap_bytes - byte_off, chunk_bits);
+            if (err == ASN1X_OK) *out_bit_len = total_bits + chunk_bits;
+            return err;
         }
-        if (err != ASN1X_OK) return err;
-        pos_bits += part.len;
-        if (!part.fragmented) break;
     }
-    *out_bit_len = pos_bits;
-    return ASN1X_OK;
 }
 
 static inline asn1x_err_t asn1x_write_unconstrained_i64(asn1x_bitwriter_t *w, asn1x_rule_t rule, int64_t value) {
@@ -448,13 +448,13 @@ static inline asn1x_err_t asn1x_write_octet_string(asn1x_bitwriter_t *w, asn1x_r
         if (sc.min > sc.max) return ASN1X_ERR_INVALID_CONSTRAINT;
         if (sc.extensible) {
             if (len >= sc.min && len <= sc.max) { asn1x_err_t err = asn1x_write_bit(w, false); if (err != ASN1X_OK) return err; }
-            else { asn1x_err_t err = asn1x_write_bit(w, true); if (err != ASN1X_OK) return err; return asn1x_write_fragmented_octets(w, rule, data, len); }
+            else { asn1x_err_t err = asn1x_write_bit(w, true); return (err != ASN1X_OK) ? err : asn1x_write_fragmented_bytes(w, rule, data, len); }
         } else if (len < sc.min || len > sc.max) return ASN1X_ERR_OUT_OF_RANGE;
         if (sc.min == sc.max) {
             if (sc.min == 0U) return ASN1X_OK;
             if (sc.min <= 2U) return asn1x_write_bytes_raw(w, data, len);
             if (sc.min < 65536U) { if (rule == ASN1X_APER) { asn1x_err_t err = asn1x_align_write(w); if (err != ASN1X_OK) return err; } return asn1x_write_bytes_raw(w, data, len); }
-            return asn1x_write_fragmented_octets(w, rule, data, len);
+            return asn1x_write_fragmented_bytes(w, rule, data, len);
         }
         if (sc.max < 65536U) {
             asn1x_err_t err = asn1x_write_constrained_i64(w, rule, (int64_t)len, (int64_t)sc.min, (int64_t)sc.max); if (err != ASN1X_OK) return err;
@@ -462,22 +462,35 @@ static inline asn1x_err_t asn1x_write_octet_string(asn1x_bitwriter_t *w, asn1x_r
             return asn1x_write_bytes_raw(w, data, len);
         }
     }
-    return asn1x_write_fragmented_octets(w, rule, data, len);
+    return asn1x_write_fragmented_bytes(w, rule, data, len);
 }
 
 static inline asn1x_err_t asn1x_read_octet_string(asn1x_bitreader_t *r, asn1x_rule_t rule, asn1x_size_constraint_t sc, uint8_t *out, size_t cap, size_t *out_len) {
     asn1x_octet_header_t hdr = { 0U, false };
     if (sc.has_constraint) {
         if (sc.min > sc.max) return ASN1X_ERR_INVALID_CONSTRAINT;
-        if (sc.extensible) { bool b = false; asn1x_err_t err = asn1x_read_bit(r, &b); if (err != ASN1X_OK) return err; if (b) return asn1x_read_fragmented_octets(r, rule, out, cap, out_len); }
+        if (sc.extensible) {
+            bool b = false; asn1x_err_t err = asn1x_read_bit(r, &b); if (err != ASN1X_OK) return err;
+            if (b) return asn1x_read_fragmented_bytes(r, rule, out, cap, out_len);
+        }
         if (sc.min == sc.max) {
-            if (sc.min >= 65536U) return asn1x_read_fragmented_octets(r, rule, out, cap, out_len);
+            if (sc.min >= 65536U) {
+                asn1x_err_t err = asn1x_read_fragmented_bytes(r, rule, out, cap, out_len);
+                if (err == ASN1X_OK && *out_len != sc.min) return ASN1X_ERR_OUT_OF_RANGE;
+                return err;
+            }
             hdr.len = sc.min; hdr.align_before_bytes = (rule == ASN1X_APER) && (sc.min > 2U);
         } else if (sc.max < 65536U) {
             int64_t l = 0; asn1x_err_t err = asn1x_read_constrained_i64(r, rule, (int64_t)sc.min, (int64_t)sc.max, &l); if (err != ASN1X_OK) return err;
             hdr.len = (size_t)l; hdr.align_before_bytes = (rule == ASN1X_APER) && (hdr.len > 0U);
-        } else { return asn1x_read_fragmented_octets(r, rule, out, cap, out_len); }
-    } else { return asn1x_read_fragmented_octets(r, rule, out, cap, out_len); }
+        } else {
+            asn1x_err_t err = asn1x_read_fragmented_bytes(r, rule, out, cap, out_len);
+            if (err == ASN1X_OK && !sc.extensible && (*out_len < sc.min || *out_len > sc.max)) return ASN1X_ERR_OUT_OF_RANGE;
+            return err;
+        }
+    } else {
+        return asn1x_read_fragmented_bytes(r, rule, out, cap, out_len);
+    }
     if (hdr.len > cap) return ASN1X_ERR_BUF_TOO_SMALL;
     if (hdr.align_before_bytes) { asn1x_err_t err = asn1x_align_read(r); if (err != ASN1X_OK) return err; }
     asn1x_err_t err = asn1x_read_bytes_raw(r, out, hdr.len); if (err == ASN1X_OK) *out_len = hdr.len; return err;
@@ -492,7 +505,7 @@ static inline asn1x_err_t asn1x_write_bit_string(asn1x_bitwriter_t *w, asn1x_rul
         if (sc.min > sc.max) return ASN1X_ERR_INVALID_CONSTRAINT;
         if (sc.extensible) {
             if (eff_len >= sc.min && eff_len <= sc.max) { asn1x_err_t err = asn1x_write_bit(w, false); if (err != ASN1X_OK) return err; }
-            else { asn1x_err_t err = asn1x_write_bit(w, true); if (err != ASN1X_OK) return err; return asn1x_write_fragmented_bits(w, rule, data, eff_len); }
+            else { asn1x_err_t err = asn1x_write_bit(w, true); return (err != ASN1X_OK) ? err : asn1x_write_fragmented_bits(w, rule, data, eff_len); }
         } else if (eff_len < sc.min || eff_len > sc.max) return ASN1X_ERR_OUT_OF_RANGE;
         if (sc.min == sc.max) {
             if (sc.min == 0U) return ASN1X_OK;
@@ -513,211 +526,244 @@ static inline asn1x_err_t asn1x_read_bit_string(asn1x_bitreader_t *r, asn1x_rule
     size_t bit_len = 0U; bool align = false;
     if (sc.has_constraint) {
         if (sc.min > sc.max) return ASN1X_ERR_INVALID_CONSTRAINT;
-        if (sc.extensible) { bool b = false; asn1x_err_t err = asn1x_read_bit(r, &b); if (err != ASN1X_OK) return err; if (b) return asn1x_read_fragmented_bits(r, rule, out, cap_bytes, out_bit_len); }
+        if (sc.extensible) {
+            bool b = false; asn1x_err_t err = asn1x_read_bit(r, &b); if (err != ASN1X_OK) return err;
+            if (b) return asn1x_read_fragmented_bits(r, rule, out, cap_bytes, out_bit_len);
+        }
         if (sc.min == sc.max) {
-            if (sc.min >= 65536U) return asn1x_read_fragmented_bits(r, rule, out, cap_bytes, out_bit_len);
+            if (sc.min >= 65536U) {
+                asn1x_err_t err = asn1x_read_fragmented_bits(r, rule, out, cap_bytes, out_bit_len);
+                if (err == ASN1X_OK && *out_bit_len != sc.min) return ASN1X_ERR_OUT_OF_RANGE;
+                return err;
+            }
             bit_len = sc.min; align = (rule == ASN1X_APER) && (sc.min > 16U);
         } else if (sc.max < 65536U) {
             int64_t l = 0; asn1x_err_t err = asn1x_read_constrained_i64(r, rule, (int64_t)sc.min, (int64_t)sc.max, &l); if (err != ASN1X_OK) return err;
             bit_len = (size_t)l; align = (rule == ASN1X_APER) && (bit_len > 0U);
-        } else { return asn1x_read_fragmented_bits(r, rule, out, cap_bytes, out_bit_len); }
-    } else { return asn1x_read_fragmented_bits(r, rule, out, cap_bytes, out_bit_len); }
+        } else {
+            asn1x_err_t err = asn1x_read_fragmented_bits(r, rule, out, cap_bytes, out_bit_len);
+            if (err == ASN1X_OK && !sc.extensible && (*out_bit_len < sc.min || *out_bit_len > sc.max)) return ASN1X_ERR_OUT_OF_RANGE;
+            return err;
+        }
+    } else {
+        return asn1x_read_fragmented_bits(r, rule, out, cap_bytes, out_bit_len);
+    }
     if ((bit_len + 7U) / 8U > cap_bytes) return ASN1X_ERR_BUF_TOO_SMALL;
     if (align) { asn1x_err_t err = asn1x_align_read(r); if (err != ASN1X_OK) return err; }
     asn1x_err_t err = asn1x_read_bits_slice(r, out, cap_bytes, bit_len); if (err == ASN1X_OK) *out_bit_len = bit_len; return err;
 }
 
 static inline asn1x_err_t asn1x_write_utf8_string(asn1x_bitwriter_t *w, asn1x_rule_t rule, const uint8_t *data, size_t len) {
-    return asn1x_write_fragmented_octets(w, rule, data, len);
+    return asn1x_write_fragmented_bytes(w, rule, data, len);
 }
 
 static inline asn1x_err_t asn1x_read_utf8_string(asn1x_bitreader_t *r, asn1x_rule_t rule, uint8_t *out, size_t cap, size_t *out_len) {
-    return asn1x_read_fragmented_octets(r, rule, out, cap, out_len);
+    return asn1x_read_fragmented_bytes(r, rule, out, cap, out_len);
 }
 
-static inline asn1x_err_t asn1x_write_ia5_chars(asn1x_bitwriter_t *w, const uint8_t *data, size_t len, uint32_t cbits) {
-    for (size_t i = 0U; i < len; i++) { asn1x_err_t err = asn1x_write_bits_u64(w, (uint64_t)data[i], cbits); if (err != ASN1X_OK) return err; }
-    return ASN1X_OK;
+static inline asn1x_err_t asn1x_write_fragmented_ia5(asn1x_bitwriter_t *w, asn1x_rule_t rule, const uint8_t *data, size_t len, uint32_t cbits) {
+    size_t off = 0U;
+    for (;;) {
+        size_t rem = len - off;
+        if (rem < 16384U) {
+            asn1x_err_t err = asn1x_write_length_determinant(w, rule, rem); if (err != ASN1X_OK) return err;
+            for (size_t i = 0U; i < rem; i++) { err = asn1x_write_bits_u64(w, (uint64_t)data[off + i], cbits); if (err != ASN1X_OK) return err; }
+            return ASN1X_OK;
+        }
+        size_t m = rem / 16384U; if (m > 4U) m = 4U;
+        size_t chunk = m * 16384U;
+        asn1x_err_t err = asn1x_write_length_fragment_header(w, rule, m); if (err != ASN1X_OK) return err;
+        for (size_t i = 0U; i < chunk; i++) { err = asn1x_write_bits_u64(w, (uint64_t)data[off + i], cbits); if (err != ASN1X_OK) return err; }
+        off += chunk;
+    }
 }
 
-static inline asn1x_err_t asn1x_read_ia5_chars(asn1x_bitreader_t *r, uint8_t *out, size_t len, uint32_t cbits) {
-    for (size_t i = 0U; i < len; i++) { uint64_t ch = 0U; asn1x_err_t err = asn1x_read_bits_u64(r, cbits, &ch); if (err != ASN1X_OK) return err; if (ch > 127U) return ASN1X_ERR_OUT_OF_RANGE; out[i] = (uint8_t)ch; }
-    return ASN1X_OK;
+static inline asn1x_err_t asn1x_read_fragmented_ia5(asn1x_bitreader_t *r, asn1x_rule_t rule, uint32_t cbits, uint8_t *out, size_t cap, size_t *out_len) {
+    size_t total = 0U;
+    for (;;) {
+        size_t chunk = 0U; bool more = false;
+        asn1x_err_t err = asn1x_read_length_fragment(r, rule, &chunk, &more); if (err != ASN1X_OK) return err;
+        if (chunk > cap - total) return ASN1X_ERR_BUF_TOO_SMALL;
+        for (size_t i = 0U; i < chunk; i++) { uint64_t ch = 0U; err = asn1x_read_bits_u64(r, cbits, &ch); if (err != ASN1X_OK) return err; if (ch > 127U) return ASN1X_ERR_OUT_OF_RANGE; out[total + i] = (uint8_t)ch; }
+        total += chunk;
+        if (!more) { *out_len = total; return ASN1X_OK; }
+    }
 }
 
 static inline asn1x_err_t asn1x_write_ia5_string(asn1x_bitwriter_t *w, asn1x_rule_t rule, const uint8_t *data, size_t len, asn1x_size_constraint_t sc) {
     for (size_t i = 0U; i < len; i++) { if (data[i] > 127U) return ASN1X_ERR_OUT_OF_RANGE; }
     uint32_t cbits = (rule == ASN1X_UPER) ? 7U : 8U;
-    bool frag = false;
     if (sc.has_constraint) {
         if (sc.min > sc.max) return ASN1X_ERR_INVALID_CONSTRAINT;
         if (sc.extensible) {
             if (len >= sc.min && len <= sc.max) { asn1x_err_t err = asn1x_write_bit(w, false); if (err != ASN1X_OK) return err; }
-            else { asn1x_err_t err = asn1x_write_bit(w, true); if (err != ASN1X_OK) return err; frag = true; }
+            else { asn1x_err_t err = asn1x_write_bit(w, true); return (err != ASN1X_OK) ? err : asn1x_write_fragmented_ia5(w, rule, data, len, cbits); }
         } else if (len < sc.min || len > sc.max) return ASN1X_ERR_OUT_OF_RANGE;
-        if (!frag) {
-            if (sc.min == sc.max) {
-                if (sc.min >= 65536U) frag = true;
-                else if (rule == ASN1X_APER && (sc.min * 8U > 16U)) { asn1x_err_t err = asn1x_align_write(w); if (err != ASN1X_OK) return err; }
-            } else if (sc.max < 65536U) {
-                asn1x_err_t err = asn1x_write_constrained_i64(w, rule, (int64_t)len, (int64_t)sc.min, (int64_t)sc.max); if (err != ASN1X_OK) return err;
-                if (rule == ASN1X_APER && len > 0U && (sc.max * 8U >= 16U)) { err = asn1x_align_write(w); if (err != ASN1X_OK) return err; }
-            } else { frag = true; }
-        }
-    } else { frag = true; }
-    if (!frag) return asn1x_write_ia5_chars(w, data, len, cbits);
-    size_t pos = 0U;
-    while (len - pos >= 16384U) {
-        size_t chunk = asn1x_next_frag_chunk(len - pos);
-        asn1x_err_t err = asn1x_write_frag_len_header(w, rule, (uint8_t)(chunk / 16384U)); if (err != ASN1X_OK) return err;
-        err = asn1x_write_ia5_chars(w, &data[pos], chunk, cbits); if (err != ASN1X_OK) return err;
-        pos += chunk;
-    }
-    asn1x_err_t err = asn1x_write_length_determinant(w, rule, len - pos);
-    return (err != ASN1X_OK) ? err : asn1x_write_ia5_chars(w, &data[pos], len - pos, cbits);
-}
-
-static inline asn1x_err_t asn1x_read_ia5_string(asn1x_bitreader_t *r, asn1x_rule_t rule, asn1x_size_constraint_t sc, uint8_t *out, size_t cap, size_t *out_len) {
-    size_t len = 0U; bool align = false; bool frag = false;
-    if (sc.has_constraint) {
-        if (sc.min > sc.max) return ASN1X_ERR_INVALID_CONSTRAINT;
-        if (sc.extensible) { bool b = false; asn1x_err_t err = asn1x_read_bit(r, &b); if (err != ASN1X_OK) return err; if (b) frag = true; }
-        if (!frag) {
-            if (sc.min == sc.max) {
-                if (sc.min >= 65536U) frag = true;
-                else { len = sc.min; align = (rule == ASN1X_APER) && (sc.min * 8U > 16U); }
-            } else if (sc.max < 65536U) {
-                int64_t l = 0; asn1x_err_t err = asn1x_read_constrained_i64(r, rule, (int64_t)sc.min, (int64_t)sc.max, &l); if (err != ASN1X_OK) return err;
-                len = (size_t)l; align = (rule == ASN1X_APER) && (len > 0U) && (sc.max * 8U >= 16U);
-            } else { frag = true; }
-        }
-    } else { frag = true; }
-    uint32_t cbits = (rule == ASN1X_UPER) ? 7U : 8U;
-    if (!frag) {
-        if (len > cap) return ASN1X_ERR_BUF_TOO_SMALL;
-        if (align) { asn1x_err_t err = asn1x_align_read(r); if (err != ASN1X_OK) return err; }
-        asn1x_err_t err = asn1x_read_ia5_chars(r, out, len, cbits);
-        if (err == ASN1X_OK) *out_len = len;
-        return err;
-    }
-    size_t pos = 0U;
-    for (;;) {
-        asn1x_len_det_t part = { 0U, false };
-        asn1x_err_t err = asn1x_read_length_det_part(r, rule, &part); if (err != ASN1X_OK) return err;
-        if (cap - pos < part.len) return ASN1X_ERR_BUF_TOO_SMALL;
-        err = asn1x_read_ia5_chars(r, &out[pos], part.len, cbits); if (err != ASN1X_OK) return err;
-        pos += part.len;
-        if (!part.fragmented) break;
-    }
-    *out_len = pos;
+        if (sc.min == sc.max) {
+            if (sc.min >= 65536U) return asn1x_write_fragmented_ia5(w, rule, data, len, cbits);
+            if (rule == ASN1X_APER && (sc.min * 8U > 16U)) { asn1x_err_t err = asn1x_align_write(w); if (err != ASN1X_OK) return err; }
+        } else if (sc.max < 65536U) {
+            asn1x_err_t err = asn1x_write_constrained_i64(w, rule, (int64_t)len, (int64_t)sc.min, (int64_t)sc.max); if (err != ASN1X_OK) return err;
+            if (rule == ASN1X_APER && len > 0U && (sc.max * 8U >= 16U)) { err = asn1x_align_write(w); if (err != ASN1X_OK) return err; }
+        } else { return asn1x_write_fragmented_ia5(w, rule, data, len, cbits); }
+    } else { return asn1x_write_fragmented_ia5(w, rule, data, len, cbits); }
+    for (size_t i = 0U; i < len; i++) { asn1x_err_t err = asn1x_write_bits_u64(w, (uint64_t)data[i], cbits); if (err != ASN1X_OK) return err; }
     return ASN1X_OK;
 }
 
-static inline asn1x_err_t asn1x_write_alpha_chars(asn1x_bitwriter_t *w, const uint8_t *data, size_t len, const uint8_t *alpha, size_t alpha_len, uint32_t cbits, bool use_raw) {
+static inline asn1x_err_t asn1x_read_ia5_string(asn1x_bitreader_t *r, asn1x_rule_t rule, asn1x_size_constraint_t sc, uint8_t *out, size_t cap, size_t *out_len) {
+    size_t len = 0U; bool align = false;
+    uint32_t cbits = (rule == ASN1X_UPER) ? 7U : 8U;
+    if (sc.has_constraint) {
+        if (sc.min > sc.max) return ASN1X_ERR_INVALID_CONSTRAINT;
+        if (sc.extensible) {
+            bool b = false; asn1x_err_t err = asn1x_read_bit(r, &b); if (err != ASN1X_OK) return err;
+            if (b) return asn1x_read_fragmented_ia5(r, rule, cbits, out, cap, out_len);
+        }
+        if (sc.min == sc.max) {
+            if (sc.min >= 65536U) {
+                asn1x_err_t err = asn1x_read_fragmented_ia5(r, rule, cbits, out, cap, out_len);
+                if (err == ASN1X_OK && *out_len != sc.min) return ASN1X_ERR_OUT_OF_RANGE;
+                return err;
+            }
+            len = sc.min; align = (rule == ASN1X_APER) && (sc.min * 8U > 16U);
+        } else if (sc.max < 65536U) {
+            int64_t l = 0; asn1x_err_t err = asn1x_read_constrained_i64(r, rule, (int64_t)sc.min, (int64_t)sc.max, &l); if (err != ASN1X_OK) return err;
+            len = (size_t)l; align = (rule == ASN1X_APER) && (len > 0U) && (sc.max * 8U >= 16U);
+        } else {
+            asn1x_err_t err = asn1x_read_fragmented_ia5(r, rule, cbits, out, cap, out_len);
+            if (err == ASN1X_OK && !sc.extensible && (*out_len < sc.min || *out_len > sc.max)) return ASN1X_ERR_OUT_OF_RANGE;
+            return err;
+        }
+    } else { return asn1x_read_fragmented_ia5(r, rule, cbits, out, cap, out_len); }
+    if (len > cap) return ASN1X_ERR_BUF_TOO_SMALL;
+    if (align) { asn1x_err_t err = asn1x_align_read(r); if (err != ASN1X_OK) return err; }
+    for (size_t i = 0U; i < len; i++) { uint64_t ch = 0U; asn1x_err_t err = asn1x_read_bits_u64(r, cbits, &ch); if (err != ASN1X_OK) return err; if (ch > 127U) return ASN1X_ERR_OUT_OF_RANGE; out[i] = (uint8_t)ch; }
+    *out_len = len; return ASN1X_OK;
+}
+
+static inline asn1x_err_t asn1x_write_permitted_chars(asn1x_bitwriter_t *w, const uint8_t *data, size_t len, const uint8_t *alpha, size_t alpha_len, uint32_t cbits, bool use_raw) {
     for (size_t i = 0U; i < len; i++) {
         size_t idx = 0U;
         if (!asn1x_alphabet_find(alpha, alpha_len, data[i], &idx)) return ASN1X_ERR_OUT_OF_RANGE;
         if (cbits > 0U) {
-            uint64_t v = use_raw ? (uint64_t)data[i] : (uint64_t)idx;
-            asn1x_err_t err = asn1x_write_bits_u64(w, v, cbits);
+            uint64_t val = use_raw ? (uint64_t)data[i] : (uint64_t)idx;
+            asn1x_err_t err = asn1x_write_bits_u64(w, val, cbits);
             if (err != ASN1X_OK) return err;
         }
     }
     return ASN1X_OK;
 }
 
-static inline asn1x_err_t asn1x_read_alpha_chars(asn1x_bitreader_t *r, uint8_t *out, size_t len, const uint8_t *alpha, size_t alpha_len, uint32_t cbits, bool use_raw) {
-    for (size_t i = 0U; i < len; i++) {
-        if (cbits == 0U) { out[i] = alpha[0]; continue; }
-        uint64_t v = 0U; asn1x_err_t err = asn1x_read_bits_u64(r, cbits, &v); if (err != ASN1X_OK) return err;
-        if (use_raw) {
-            size_t dummy = 0U;
-            if (!asn1x_alphabet_find(alpha, alpha_len, (uint8_t)v, &dummy)) return ASN1X_ERR_OUT_OF_RANGE;
-            out[i] = (uint8_t)v;
-        } else {
-            if ((size_t)v >= alpha_len) return ASN1X_ERR_OUT_OF_RANGE;
-            out[i] = alpha[(size_t)v];
+static inline asn1x_err_t asn1x_write_fragmented_permitted(asn1x_bitwriter_t *w, asn1x_rule_t rule, const uint8_t *data, size_t len, const uint8_t *alpha, size_t alpha_len, uint32_t cbits, bool use_raw) {
+    size_t off = 0U;
+    for (;;) {
+        size_t rem = len - off;
+        if (rem < 16384U) {
+            asn1x_err_t err = asn1x_write_length_determinant(w, rule, rem); if (err != ASN1X_OK) return err;
+            return asn1x_write_permitted_chars(w, data + off, rem, alpha, alpha_len, cbits, use_raw);
         }
+        size_t m = rem / 16384U; if (m > 4U) m = 4U;
+        size_t chunk = m * 16384U;
+        asn1x_err_t err = asn1x_write_length_fragment_header(w, rule, m); if (err != ASN1X_OK) return err;
+        err = asn1x_write_permitted_chars(w, data + off, chunk, alpha, alpha_len, cbits, use_raw); if (err != ASN1X_OK) return err;
+        off += chunk;
     }
-    return ASN1X_OK;
 }
 
-static inline asn1x_err_t asn1x_write_alphabet_string(asn1x_bitwriter_t *w, asn1x_rule_t rule, const uint8_t *data, size_t len, asn1x_size_constraint_t sc, const uint8_t *alpha, size_t alpha_len) {
-    uint32_t cbits = 0U; bool use_raw = false;
-    asn1x_err_t err = asn1x_alphabet_params(rule, alpha, alpha_len, &cbits, &use_raw); if (err != ASN1X_OK) return err;
-    for (size_t i = 0U; i < len; i++) { size_t d = 0U; if (!asn1x_alphabet_find(alpha, alpha_len, data[i], &d)) return ASN1X_ERR_OUT_OF_RANGE; }
-    bool frag = false;
+static inline asn1x_err_t asn1x_write_permitted_string(asn1x_bitwriter_t *w, asn1x_rule_t rule, const uint8_t *data, size_t len, const uint8_t *alpha, size_t alpha_len, asn1x_size_constraint_t sc) {
+    if (!asn1x_alphabet_valid(alpha, alpha_len)) return ASN1X_ERR_INVALID_CONSTRAINT;
+    for (size_t i = 0U; i < len; i++) { size_t idx = 0U; if (!asn1x_alphabet_find(alpha, alpha_len, data[i], &idx)) return ASN1X_ERR_OUT_OF_RANGE; }
+    bool use_raw = false;
+    uint32_t cbits = asn1x_alphabet_bits(rule, alpha, alpha_len, &use_raw);
     if (sc.has_constraint) {
         if (sc.min > sc.max) return ASN1X_ERR_INVALID_CONSTRAINT;
         if (sc.extensible) {
-            if (len >= sc.min && len <= sc.max) { err = asn1x_write_bit(w, false); if (err != ASN1X_OK) return err; }
-            else { err = asn1x_write_bit(w, true); if (err != ASN1X_OK) return err; frag = true; }
+            if (len >= sc.min && len <= sc.max) { asn1x_err_t err = asn1x_write_bit(w, false); if (err != ASN1X_OK) return err; }
+            else { asn1x_err_t err = asn1x_write_bit(w, true); return (err != ASN1X_OK) ? err : asn1x_write_fragmented_permitted(w, rule, data, len, alpha, alpha_len, cbits, use_raw); }
         } else if (len < sc.min || len > sc.max) return ASN1X_ERR_OUT_OF_RANGE;
-        if (!frag) {
-            if (sc.min == sc.max) {
-                if (sc.min >= 65536U) frag = true;
-                else if (rule == ASN1X_APER && (sc.min * (size_t)cbits > 16U)) { err = asn1x_align_write(w); if (err != ASN1X_OK) return err; }
-            } else if (sc.max < 65536U) {
-                err = asn1x_write_constrained_i64(w, rule, (int64_t)len, (int64_t)sc.min, (int64_t)sc.max); if (err != ASN1X_OK) return err;
-                if (rule == ASN1X_APER && len > 0U && (sc.max * (size_t)cbits >= 16U)) { err = asn1x_align_write(w); if (err != ASN1X_OK) return err; }
-            } else { frag = true; }
-        }
-    } else { frag = true; }
-    if (!frag) return asn1x_write_alpha_chars(w, data, len, alpha, alpha_len, cbits, use_raw);
-    size_t pos = 0U;
-    while (len - pos >= 16384U) {
-        size_t chunk = asn1x_next_frag_chunk(len - pos);
-        err = asn1x_write_frag_len_header(w, rule, (uint8_t)(chunk / 16384U)); if (err != ASN1X_OK) return err;
-        err = asn1x_write_alpha_chars(w, &data[pos], chunk, alpha, alpha_len, cbits, use_raw); if (err != ASN1X_OK) return err;
-        pos += chunk;
-    }
-    err = asn1x_write_length_determinant(w, rule, len - pos);
-    return (err != ASN1X_OK) ? err : asn1x_write_alpha_chars(w, &data[pos], len - pos, alpha, alpha_len, cbits, use_raw);
+        if (sc.min == sc.max) {
+            if (sc.min >= 65536U) return asn1x_write_fragmented_permitted(w, rule, data, len, alpha, alpha_len, cbits, use_raw);
+            if (rule == ASN1X_APER && (sc.min * (size_t)cbits > 16U)) { asn1x_err_t err = asn1x_align_write(w); if (err != ASN1X_OK) return err; }
+        } else if (sc.max < 65536U) {
+            asn1x_err_t err = asn1x_write_constrained_i64(w, rule, (int64_t)len, (int64_t)sc.min, (int64_t)sc.max); if (err != ASN1X_OK) return err;
+            if (rule == ASN1X_APER && len > 0U && (sc.max * (size_t)cbits >= 16U)) { err = asn1x_align_write(w); if (err != ASN1X_OK) return err; }
+        } else { return asn1x_write_fragmented_permitted(w, rule, data, len, alpha, alpha_len, cbits, use_raw); }
+    } else { return asn1x_write_fragmented_permitted(w, rule, data, len, alpha, alpha_len, cbits, use_raw); }
+    return asn1x_write_permitted_chars(w, data, len, alpha, alpha_len, cbits, use_raw);
 }
 
-static inline asn1x_err_t asn1x_read_alphabet_string(asn1x_bitreader_t *r, asn1x_rule_t rule, asn1x_size_constraint_t sc, const uint8_t *alpha, size_t alpha_len, uint8_t *out, size_t cap, size_t *out_len) {
-    uint32_t cbits = 0U; bool use_raw = false;
-    asn1x_err_t err = asn1x_alphabet_params(rule, alpha, alpha_len, &cbits, &use_raw); if (err != ASN1X_OK) return err;
-    size_t len = 0U; bool align = false; bool frag = false;
-    if (sc.has_constraint) {
-        if (sc.min > sc.max) return ASN1X_ERR_INVALID_CONSTRAINT;
-        if (sc.extensible) { bool b = false; err = asn1x_read_bit(r, &b); if (err != ASN1X_OK) return err; if (b) frag = true; }
-        if (!frag) {
-            if (sc.min == sc.max) {
-                if (sc.min >= 65536U) frag = true;
-                else { len = sc.min; align = (rule == ASN1X_APER) && (sc.min * (size_t)cbits > 16U); }
-            } else if (sc.max < 65536U) {
-                int64_t l = 0; err = asn1x_read_constrained_i64(r, rule, (int64_t)sc.min, (int64_t)sc.max, &l); if (err != ASN1X_OK) return err;
-                len = (size_t)l; align = (rule == ASN1X_APER) && (len > 0U) && (sc.max * (size_t)cbits >= 16U);
-            } else { frag = true; }
+static inline asn1x_err_t asn1x_read_permitted_chars(asn1x_bitreader_t *r, const uint8_t *alpha, size_t alpha_len, uint32_t cbits, bool use_raw, uint8_t *out, size_t len) {
+    for (size_t i = 0U; i < len; i++) {
+        if (cbits == 0U) { out[i] = alpha[0]; }
+        else {
+            uint64_t val = 0U; asn1x_err_t err = asn1x_read_bits_u64(r, cbits, &val); if (err != ASN1X_OK) return err;
+            if (use_raw) {
+                if (val > 255U) return ASN1X_ERR_OUT_OF_RANGE;
+                size_t idx = 0U;
+                if (!asn1x_alphabet_find(alpha, alpha_len, (uint8_t)val, &idx)) return ASN1X_ERR_OUT_OF_RANGE;
+                out[i] = (uint8_t)val;
+            } else {
+                if (val >= (uint64_t)alpha_len) return ASN1X_ERR_OUT_OF_RANGE;
+                out[i] = alpha[(size_t)val];
+            }
         }
-    } else { frag = true; }
-    if (!frag) {
-        if (len > cap) return ASN1X_ERR_BUF_TOO_SMALL;
-        if (align) { err = asn1x_align_read(r); if (err != ASN1X_OK) return err; }
-        err = asn1x_read_alpha_chars(r, out, len, alpha, alpha_len, cbits, use_raw);
-        if (err == ASN1X_OK) *out_len = len;
-        return err;
     }
-    size_t pos = 0U;
-    for (;;) {
-        asn1x_len_det_t part = { 0U, false };
-        err = asn1x_read_length_det_part(r, rule, &part); if (err != ASN1X_OK) return err;
-        if (cap - pos < part.len) return ASN1X_ERR_BUF_TOO_SMALL;
-        err = asn1x_read_alpha_chars(r, &out[pos], part.len, alpha, alpha_len, cbits, use_raw); if (err != ASN1X_OK) return err;
-        pos += part.len;
-        if (!part.fragmented) break;
-    }
-    *out_len = pos;
     return ASN1X_OK;
 }
 
+static inline asn1x_err_t asn1x_read_fragmented_permitted(asn1x_bitreader_t *r, asn1x_rule_t rule, const uint8_t *alpha, size_t alpha_len, uint32_t cbits, bool use_raw, uint8_t *out, size_t cap, size_t *out_len) {
+    size_t total = 0U;
+    for (;;) {
+        size_t chunk = 0U; bool more = false;
+        asn1x_err_t err = asn1x_read_length_fragment(r, rule, &chunk, &more); if (err != ASN1X_OK) return err;
+        if (chunk > cap - total) return ASN1X_ERR_BUF_TOO_SMALL;
+        err = asn1x_read_permitted_chars(r, alpha, alpha_len, cbits, use_raw, out + total, chunk); if (err != ASN1X_OK) return err;
+        total += chunk;
+        if (!more) { *out_len = total; return ASN1X_OK; }
+    }
+}
+
+static inline asn1x_err_t asn1x_read_permitted_string(asn1x_bitreader_t *r, asn1x_rule_t rule, const uint8_t *alpha, size_t alpha_len, asn1x_size_constraint_t sc, uint8_t *out, size_t cap, size_t *out_len) {
+    if (!asn1x_alphabet_valid(alpha, alpha_len)) return ASN1X_ERR_INVALID_CONSTRAINT;
+    bool use_raw = false;
+    uint32_t cbits = asn1x_alphabet_bits(rule, alpha, alpha_len, &use_raw);
+    size_t len = 0U; bool align = false;
+    if (sc.has_constraint) {
+        if (sc.min > sc.max) return ASN1X_ERR_INVALID_CONSTRAINT;
+        if (sc.extensible) {
+            bool b = false; asn1x_err_t err = asn1x_read_bit(r, &b); if (err != ASN1X_OK) return err;
+            if (b) return asn1x_read_fragmented_permitted(r, rule, alpha, alpha_len, cbits, use_raw, out, cap, out_len);
+        }
+        if (sc.min == sc.max) {
+            if (sc.min >= 65536U) {
+                asn1x_err_t err = asn1x_read_fragmented_permitted(r, rule, alpha, alpha_len, cbits, use_raw, out, cap, out_len);
+                if (err == ASN1X_OK && *out_len != sc.min) return ASN1X_ERR_OUT_OF_RANGE;
+                return err;
+            }
+            len = sc.min; align = (rule == ASN1X_APER) && (sc.min * (size_t)cbits > 16U);
+        } else if (sc.max < 65536U) {
+            int64_t l = 0; asn1x_err_t err = asn1x_read_constrained_i64(r, rule, (int64_t)sc.min, (int64_t)sc.max, &l); if (err != ASN1X_OK) return err;
+            len = (size_t)l; align = (rule == ASN1X_APER) && (len > 0U) && (sc.max * (size_t)cbits >= 16U);
+        } else {
+            asn1x_err_t err = asn1x_read_fragmented_permitted(r, rule, alpha, alpha_len, cbits, use_raw, out, cap, out_len);
+            if (err == ASN1X_OK && !sc.extensible && (*out_len < sc.min || *out_len > sc.max)) return ASN1X_ERR_OUT_OF_RANGE;
+            return err;
+        }
+    } else { return asn1x_read_fragmented_permitted(r, rule, alpha, alpha_len, cbits, use_raw, out, cap, out_len); }
+    if (len > cap) return ASN1X_ERR_BUF_TOO_SMALL;
+    if (align) { asn1x_err_t err = asn1x_align_read(r); if (err != ASN1X_OK) return err; }
+    asn1x_err_t err = asn1x_read_permitted_chars(r, alpha, alpha_len, cbits, use_raw, out, len);
+    if (err == ASN1X_OK) *out_len = len;
+    return err;
+}
+
 static inline asn1x_err_t asn1x_write_numeric_string(asn1x_bitwriter_t *w, asn1x_rule_t rule, const uint8_t *data, size_t len, asn1x_size_constraint_t sc) {
-    return asn1x_write_alphabet_string(w, rule, data, len, sc, ASN1X_NUMERIC_ALPHABET, sizeof(ASN1X_NUMERIC_ALPHABET));
+    return asn1x_write_permitted_string(w, rule, data, len, ASN1X_NUMERIC_ALPHABET, 11U, sc);
 }
 
 static inline asn1x_err_t asn1x_read_numeric_string(asn1x_bitreader_t *r, asn1x_rule_t rule, asn1x_size_constraint_t sc, uint8_t *out, size_t cap, size_t *out_len) {
-    return asn1x_read_alphabet_string(r, rule, sc, ASN1X_NUMERIC_ALPHABET, sizeof(ASN1X_NUMERIC_ALPHABET), out, cap, out_len);
+    return asn1x_read_permitted_string(r, rule, ASN1X_NUMERIC_ALPHABET, 11U, sc, out, cap, out_len);
 }
 
 static inline asn1x_err_t asn1x_write_sequence_of_len(asn1x_bitwriter_t *w, asn1x_rule_t rule, size_t len, asn1x_size_constraint_t sc) {
@@ -743,16 +789,22 @@ static inline asn1x_err_t asn1x_read_sequence_of_len(asn1x_bitreader_t *r, asn1x
     return asn1x_read_length_determinant(r, rule, out_len);
 }
 
+static inline asn1x_err_t asn1x_write_open_type(asn1x_bitwriter_t *w, asn1x_rule_t rule, const uint8_t *data, size_t len) {
+    if (len == 0U) {
+        asn1x_err_t err = asn1x_write_length_determinant(w, rule, 1U);
+        return (err != ASN1X_OK) ? err : asn1x_write_bits_u64(w, 0U, 8U);
+    }
+    return asn1x_write_fragmented_bytes(w, rule, data, len);
+}
+
 static inline asn1x_err_t asn1x_skip_open_type(asn1x_bitreader_t *r, asn1x_rule_t rule) {
     for (;;) {
-        asn1x_len_det_t part = { 0U, false };
-        asn1x_err_t err = asn1x_read_length_det_part(r, rule, &part);
-        if (err != ASN1X_OK) return err;
-        if (part.len > asn1x_br_bits_rem(r) / 8U) return ASN1X_ERR_EOF;
-        r->bit_pos += part.len * 8U;
-        if (!part.fragmented) break;
+        size_t chunk = 0U; bool more = false;
+        asn1x_err_t err = asn1x_read_length_fragment(r, rule, &chunk, &more); if (err != ASN1X_OK) return err;
+        if (chunk > asn1x_br_bits_rem(r) / 8U) return ASN1X_ERR_EOF;
+        r->bit_pos += chunk * 8U;
+        if (!more) return ASN1X_OK;
     }
-    return ASN1X_OK;
 }
 
 static inline asn1x_err_t asn1x_skip_sequence_extensions(asn1x_bitreader_t *r, asn1x_rule_t rule) {
