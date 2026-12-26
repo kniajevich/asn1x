@@ -1,4 +1,4 @@
--- Realistic V2X-style module covering core ITU-T X.691 UPER/APER constructs
+-- Realistic V2X-style module covering ITU-T X.691 UPER/APER constructs
 SampleITS DEFINITIONS AUTOMATIC TAGS ::= BEGIN
 
 Speed ::= INTEGER (-1000..16383)
@@ -19,6 +19,23 @@ DeviceId ::= OCTET STRING (SIZE (4))
 
 Payload ::= OCTET STRING (SIZE (1..64))
 
+Tag8 ::= BIT STRING (SIZE (8))
+
+Mask20 ::= BIT STRING (SIZE (20))
+
+Flags ::= BIT STRING (SIZE (1..24))
+
+NamedFlags ::= BIT STRING {
+    critical(0),
+    urgent(1),
+    encrypted(2),
+    ack(3)
+}
+
+Label ::= IA5String (SIZE (1..32))
+
+Note ::= UTF8String (SIZE (1..64))
+
 VehicleAlert ::= SEQUENCE {
     stationId   INTEGER (0..65535),
     active      BOOLEAN,
@@ -27,6 +44,12 @@ VehicleAlert ::= SEQUENCE {
     extCount    ExtCounter OPTIONAL,
     shortTag    ShortTag,
     deviceId    DeviceId,
+    tag8        Tag8,
+    mask20      Mask20,
+    flags       Flags,
+    namedFlags  NamedFlags,
+    label       Label,
+    note        Note OPTIONAL,
     payload     Payload,
     ...
 }
