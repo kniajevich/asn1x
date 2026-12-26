@@ -1,0 +1,7 @@
+[package]
+name = "asn1-codec-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]

@@ -1,0 +1,10 @@
+[package]
+name = "asn1-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+asn1-codec-core = { path = "../asn1-codec-core" }
+asn1-parser = { path = "../asn1-parser" }
+asn1-codegen = { path = "../asn1-codegen" }

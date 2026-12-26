@@ -1,0 +1,8 @@
+[package]
+name = "asn1-codegen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+asn1-ast = { path = "../asn1-ast" }

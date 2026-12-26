@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/asn1-codec-core",
+    "crates/asn1-ast",
+    "crates/asn1-parser",
+    "crates/asn1-codegen",
+    "crates/asn1-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+authors = ["kniajevich"]
