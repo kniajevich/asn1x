@@ -31,5 +31,7 @@ jobs:
         run: pip install --quiet pycrate
       - name: Run UPER/APER differential fuzz test (Rust + C99 ASan/UBSan)
         run: python3 scripts/diff_test_pycrate.py
-      - name: Run COER differential fuzz test (Rust)
+      - name: Run COER differential fuzz test (Rust + C99 ASan/UBSan)
         run: python3 scripts/diff_test_oer.py
+      - name: Run SEQUENCE extensions & [[ ... ]] test (Rust + C99)
+        run: python3 scripts/diff_test_ext.py

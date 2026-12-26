@@ -1,0 +1,15 @@
+ExtV2Demo DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+
+ExtMsg ::= SEQUENCE {
+    id     INTEGER (0..255),
+    active BOOLEAN,
+    ...,
+    v2Tag  INTEGER (0..15) OPTIONAL,
+    [[
+        gFlag BOOLEAN,
+        gCode IA5String (SIZE (1..8)) OPTIONAL
+    ]],
+    ...
+}
+
+END
