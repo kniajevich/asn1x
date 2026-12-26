@@ -17,6 +17,10 @@ def bytes_to_rust_slice(data: bytes) -> str:
     return "&[" + ", ".join(f"0x{b:02X}" for b in data) + "]"
 
 
+def bytes_to_rust_vec(data: bytes) -> str:
+    return "vec![" + ", ".join(f"0x{b:02X}" for b in data) + "]"
+
+
 def build_alert_rust(a: dict) -> str:
     speed = f"Some(Speed({a['speed']}))" if "speed" in a else "None"
     ext = f"Some(ExtCounter({a['extCount']}))" if "extCount" in a else "None"
@@ -33,9 +37,9 @@ def build_alert_rust(a: dict) -> str:
         f"station_type: {enum_map[a['stationType']]}, "
         f"speed: {speed}, "
         f"ext_count: {ext}, "
-        f"short_tag: ShortTag({bytes_to_rust_slice(a['shortTag'])}.to_vec()), "
-        f"device_id: DeviceId({bytes_to_rust_slice(a['deviceId'])}.to_vec()), "
-        f"payload: Payload({bytes_to_rust_slice(a['payload'])}.to_vec()), "
+        f"short_tag: ShortTag({bytes_to_rust_vec(a['shortTag'])}), "
+        f"device_id: DeviceId({bytes_to_rust_vec(a['deviceId'])}), "
+        f"payload: Payload({bytes_to_rust_vec(a['payload'])}), "
         "}"
     )
 
