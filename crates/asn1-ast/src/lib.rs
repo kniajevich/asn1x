@@ -58,6 +58,13 @@ pub enum TypeExpr {
     },
     BitString {
         size: Option<IntRange>,
+        named: Vec<NamedNumber>,
+    },
+    Ia5String {
+        size: Option<IntRange>,
+    },
+    Utf8String {
+        size: Option<IntRange>,
     },
     Sequence {
         fields: Vec<Field>,

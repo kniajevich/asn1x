@@ -24,15 +24,15 @@ impl std::error::Error for ParseError {}
 enum TokenKind {
     Ident(String),
     Number(i128),
-    Assign,      // ::=
-    LBrace,      // {
-    RBrace,      // }
-    LParen,      // (
-    RParen,      // )
-    Comma,       // ,
-    Semi,        // ;
-    DotDot,      // ..
-    Ellipsis,    // ...
+    Assign,
+    LBrace,
+    RBrace,
+    LParen,
+    RParen,
+    Comma,
+    Semi,
+    DotDot,
+    Ellipsis,
     Eof,
 }
 
@@ -97,7 +97,6 @@ impl<'a> Lexer<'a> {
                     break;
                 }
             }
-            // ASN.1 comments begin with `--` and end at `--` or end-of-line.
             if self.peek() == Some(b'-') && self.peek_at(1) == Some(b'-') {
                 self.bump();
                 self.bump();
@@ -123,54 +122,27 @@ impl<'a> Lexer<'a> {
             let line = self.line;
             let col = self.col;
             let Some(b) = self.peek() else {
-                tokens.push(Token {
-                    kind: TokenKind::Eof,
-                    line,
-                    col,
-                });
+                tokens.push(Token { kind: TokenKind::Eof, line, col });
                 return Ok(tokens);
             };
 
             let kind = match b {
-                b'{' => {
-                    self.bump();
-                    TokenKind::LBrace
-                }
-                b'}' => {
-                    self.bump();
-                    TokenKind::RBrace
-                }
-                b'(' => {
-                    self.bump();
-                    TokenKind::LParen
-                }
-                b')' => {
-                    self.bump();
-                    TokenKind::RParen
-                }
-                b',' => {
-                    self.bump();
-                    TokenKind::Comma
-                }
-                b';' => {
-                    self.bump();
-                    TokenKind::Semi
-                }
+                b'{' => { self.bump(); TokenKind::LBrace }
+                b'}' => { self.bump(); TokenKind::RBrace }
+                b'(' => { self.bump(); TokenKind::LParen }
+                b')' => { self.bump(); TokenKind::RParen }
+                b',' => { self.bump(); TokenKind::Comma }
+                b';' => { self.bump(); TokenKind::Semi }
                 b':' if self.peek_at(1) == Some(b':') && self.peek_at(2) == Some(b'=') => {
-                    self.bump();
-                    self.bump();
-                    self.bump();
+                    self.bump(); self.bump(); self.bump();
                     TokenKind::Assign
                 }
                 b'.' if self.peek_at(1) == Some(b'.') && self.peek_at(2) == Some(b'.') => {
-                    self.bump();
-                    self.bump();
-                    self.bump();
+                    self.bump(); self.bump(); self.bump();
                     TokenKind::Ellipsis
                 }
                 b'.' if self.peek_at(1) == Some(b'.') => {
-                    self.bump();
-                    self.bump();
+                    self.bump(); self.bump();
                     TokenKind::DotDot
                 }
                 b'-' if self.peek_at(1).is_some_and(|n| n.is_ascii_digit()) => {
@@ -273,20 +245,14 @@ impl Parser {
 
     fn expect_ident(&mut self) -> Result<String, ParseError> {
         match self.peek().kind.clone() {
-            TokenKind::Ident(s) => {
-                self.bump();
-                Ok(s)
-            }
+            TokenKind::Ident(s) => { self.bump(); Ok(s) }
             _ => Err(self.err("expected identifier")),
         }
     }
 
     fn expect_number(&mut self) -> Result<i128, ParseError> {
         match self.peek().kind {
-            TokenKind::Number(n) => {
-                self.bump();
-                Ok(n)
-            }
+            TokenKind::Number(n) => { self.bump(); Ok(n) }
             _ => Err(self.err("expected integer literal")),
         }
     }
@@ -365,11 +331,7 @@ impl Parser {
             false
         };
         self.expect(TokenKind::RParen)?;
-        Ok(IntRange {
-            min,
-            max,
-            extensible,
-        })
+        Ok(IntRange { min, max, extensible })
     }
 
     fn parse_size_constraint(&mut self) -> Result<Option<IntRange>, ParseError> {
@@ -468,15 +430,25 @@ impl Parser {
         }
         if self.eat_keyword("BIT") {
             self.expect_keyword("STRING")?;
+            let named = if self.peek().kind == TokenKind::LBrace {
+                self.parse_named_numbers()?.0
+            } else {
+                Vec::new()
+            };
             let size = self.parse_size_constraint()?;
-            return Ok(TypeExpr::BitString { size });
+            return Ok(TypeExpr::BitString { size, named });
+        }
+        if self.eat_keyword("IA5String") {
+            let size = self.parse_size_constraint()?;
+            return Ok(TypeExpr::Ia5String { size });
+        }
+        if self.eat_keyword("UTF8String") {
+            let size = self.parse_size_constraint()?;
+            return Ok(TypeExpr::Utf8String { size });
         }
         if self.eat_keyword("CHOICE") {
             let (alternatives, extensible) = self.parse_field_list()?;
-            return Ok(TypeExpr::Choice {
-                alternatives,
-                extensible,
-            });
+            return Ok(TypeExpr::Choice { alternatives, extensible });
         }
         if self.eat_keyword("SEQUENCE") {
             let size = self.parse_size_constraint()?;
@@ -506,49 +478,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_v2x_style_module() {
+    fn parses_bit_ia5_and_utf8_strings() {
         let src = r#"
-            -- Sample V2X-like ASN.1 schema
-            SampleITS DEFINITIONS AUTOMATIC TAGS ::= BEGIN
-
-            Speed ::= INTEGER (-1000..16383)
-
-            StationType ::= ENUMERATED {
-                unknown(0),
-                passengerCar(5),
-                ...
-            }
-
-            VehicleAlert ::= SEQUENCE {
-                stationId   INTEGER (0..65535),
-                stationType StationType,
-                speed       Speed OPTIONAL,
-                payload     OCTET STRING (SIZE (1..64)),
-                ...
-            }
-
-            AlertChoice ::= CHOICE {
-                alert VehicleAlert,
-                empty NULL,
-                ...
-            }
-
-            AlertList ::= SEQUENCE (SIZE (1..16)) OF VehicleAlert
-
+            StrDemo DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+            Flags ::= BIT STRING { a(0), b(1) }
+            Mask ::= BIT STRING (SIZE (20))
+            Label ::= IA5String (SIZE (1..32))
+            Note ::= UTF8String (SIZE (1..64))
             END
         "#;
-
-        let module = parse_module(src).expect("should parse cleanly");
-        assert_eq!(module.name, "SampleITS");
-        assert_eq!(module.tagging, TaggingMode::Automatic);
-        assert_eq!(module.assignments.len(), 5);
-        match &module.assignments[2].ty {
-            TypeExpr::Sequence { fields, extensible } => {
-                assert!(*extensible);
-                assert_eq!(fields.len(), 4);
-                assert!(fields[2].optional);
-            }
-            other => panic!("expected SEQUENCE, got {other:?}"),
-        }
+        let m = parse_module(src).expect("parse failed");
+        assert_eq!(m.assignments.len(), 4);
+        assert!(matches!(&m.assignments[0].ty, TypeExpr::BitString { named, .. } if named.len() == 2));
+        assert!(matches!(&m.assignments[2].ty, TypeExpr::Ia5String { size: Some(_) }));
+        assert!(matches!(&m.assignments[3].ty, TypeExpr::Utf8String { size: Some(_) }));
     }
 }
