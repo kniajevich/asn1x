@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Differential fuzz test: verify asn1x Rust COER (ITU-T X.696) codec vs pycrate."""
+"""Differential fuzz test: verify asn1x Rust & ISO C99 COER (X.696) codecs vs pycrate."""
 
 import importlib.util
 import pathlib
 import random
+import shutil
 import string
 import subprocess
 import sys
@@ -13,6 +14,7 @@ from pycrate_asn1c.asnproc import GLOBAL, PycrateGenerator, compile_text, genera
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FIXTURE = ROOT / "tests" / "fixtures" / "sample_its.asn"
+C_OER_RUNTIME = ROOT / "runtime" / "c" / "asn1x_oer.h"
 
 ENUM_KEYS = ["unknown", "pedestrian", "passengerCar", "bus"]
 RUST_ENUM = {
@@ -21,7 +23,17 @@ RUST_ENUM = {
     "passengerCar": "StationType::PassengerCar",
     "bus": "StationType::Bus",
 }
+C_ENUM = {
+    "unknown": "StationType_OER_UNKNOWN",
+    "pedestrian": "StationType_OER_PEDESTRIAN",
+    "passengerCar": "StationType_OER_PASSENGER_CAR",
+    "bus": "StationType_OER_BUS",
+}
 UTF8_SAMPLES = ["ok", "V2X-alert", "caf\u00e9", "\u043f\u0440\u0438\u0432\u0435\u0442", "edge\U0001f680"]
+
+
+def bytes_to_c_array(data: bytes) -> str:
+    return "{" + ", ".join(f"0x{b:02X}U" for b in data) + "}" if data else "{0U}"
 
 
 def bytes_to_rust_slice(data: bytes) -> str:
@@ -74,14 +86,63 @@ def build_alert_rust(a: dict) -> str:
 
 def build_message_rust(m: dict) -> str:
     alt_name, alt_val = m["body"]
-    if alt_name == "alert":
-        body = f"AlertChoice::Alert({build_alert_rust(alt_val)})"
-    elif alt_name == "empty":
-        body = "AlertChoice::Empty"
-    else:
-        body = f"AlertChoice::Ping({alt_val})"
+    if alt_name == "alert": body = f"AlertChoice::Alert({build_alert_rust(alt_val)})"
+    elif alt_name == "empty": body = "AlertChoice::Empty"
+    else: body = f"AlertChoice::Ping({alt_val})"
     extra = f"Some(AlertList(vec![{', '.join(build_alert_rust(x) for x in m['extra'])}]))" if "extra" in m else "None"
     return f"Message {{ version: {m['version']}, body: {body}, extra: {extra} }}"
+
+
+def c_copy(var: str, field: str, data: bytes, len_field: str = "len", len_val: int | None = None) -> str:
+    lval = len(data) if len_val is None else len_val
+    if not data:
+        return f"    ({var}).{field}.{len_field} = {lval}U;"
+    return f"    {{ const uint8_t tb[] = {bytes_to_c_array(data)}; memcpy(({var}).{field}.data, tb, {len(data)}U); ({var}).{field}.{len_field} = {lval}U; }}"
+
+
+def build_alert_c(a: dict, var: str) -> str:
+    lines = [
+        f"    memset(&({var}), 0, sizeof({var}));",
+        f"    ({var}).station_id = (int64_t){a['stationId']};",
+        f"    ({var}).active = {'true' if a['active'] else 'false'};",
+        f"    ({var}).station_type = {C_ENUM[a['stationType']]};",
+    ]
+    if "speed" in a: lines.append(f"    ({var}).has_speed = true; ({var}).speed = (int64_t){a['speed']};")
+    if "extCount" in a: lines.append(f"    ({var}).has_ext_count = true; ({var}).ext_count = (int64_t){a['extCount']};")
+    lines.append(c_copy(var, "short_tag", a["shortTag"]))
+    lines.append(c_copy(var, "device_id", a["deviceId"]))
+    lines.append(c_copy(var, "tag8", bitstr_to_bytes(*a["tag8"]), "bit_len", a["tag8"][1]))
+    lines.append(c_copy(var, "mask20", bitstr_to_bytes(*a["mask20"]), "bit_len", a["mask20"][1]))
+    lines.append(c_copy(var, "flags", bitstr_to_bytes(*a["flags"]), "bit_len", a["flags"][1]))
+    nf_v, nf_l = trim_named_bits(*a["namedFlags"])
+    lines.append(c_copy(var, "named_flags", bitstr_to_bytes(nf_v, nf_l), "bit_len", nf_l))
+    lines.append(c_copy(var, "label", a["label"].encode("ascii")))
+    if "note" in a:
+        lines.append(f"    ({var}).has_note = true;")
+        lines.append(c_copy(var, "note", a["note"].encode("utf-8")))
+    lines.append(c_copy(var, "payload", a["payload"]))
+    return "\n".join(lines)
+
+
+def build_message_c_func(idx: int, name: str, m: dict, coer: bytes) -> str:
+    lines = [f"static void test_oer_{idx}(void) {{", "    Message_oer_t expected; memset(&expected, 0, sizeof(expected));"]
+    lines.append(f"    expected.version = (int64_t){m['version']};")
+    alt_name, alt_val = m["body"]
+    if alt_name == "alert":
+        lines.append("    expected.body.tag = AlertChoice_OER_ALERT;")
+        lines.append(build_alert_c(alt_val, "expected.body.u.alert"))
+    elif alt_name == "empty":
+        lines.append("    expected.body.tag = AlertChoice_OER_EMPTY;")
+    else:
+        lines.append("    expected.body.tag = AlertChoice_OER_PING;")
+        lines.append(f"    expected.body.u.ping = (int64_t){alt_val};")
+    if "extra" in m:
+        lines.append(f"    expected.has_extra = true; expected.extra.len = {len(m['extra'])}U;")
+        for i, item in enumerate(m["extra"]):
+            lines.append(build_alert_c(item, f"expected.extra.items[{i}]"))
+    lines.append(f"    {{ const uint8_t rc[] = {bytes_to_c_array(coer)}; check_c_oer(\"{name}\", &expected, rc, sizeof(rc)); }}")
+    lines.append("}")
+    return "\n".join(lines)
 
 
 def random_alert(rng: random.Random) -> dict:
@@ -115,6 +176,7 @@ def random_message(rng: random.Random) -> dict:
 def main() -> int:
     asn_src = FIXTURE.read_text(encoding="utf-8")
     gen_rs = subprocess.check_output(["cargo", "run", "--quiet", "-p", "asn1-cli", "--", "gen-oer", str(FIXTURE)], cwd=ROOT, text=True)
+    gen_h = subprocess.check_output(["cargo", "run", "--quiet", "-p", "asn1-cli", "--", "gen-c-oer", str(FIXTURE)], cwd=ROOT, text=True)
 
     rng = random.Random(20261226)
     s1 = {"stationId": 0x1234, "active": True, "stationType": "passengerCar", "speed": -250, "extCount": 42, "shortTag": bytes([0xDE, 0xAD]), "deviceId": bytes([1, 2, 3, 4]), "tag8": (0b10110011, 8), "mask20": (0xABCDE, 20), "flags": (0b10101, 5), "namedFlags": trim_named_bits(0b1010, 4), "label": "V2X-OK", "note": "caf\u00e9\U0001f680", "payload": b"hello-v2x"}
@@ -143,12 +205,13 @@ def main() -> int:
         spec.loader.exec_module(py_mod)
         msg_obj = py_mod.SampleITS.Message
 
-        checks = []
-        for name, msg in cases:
+        checks, c_funcs, c_calls = [], [], []
+        for idx, (name, msg) in enumerate(cases):
             msg_obj.set_val(msg)
             coer = msg_obj.to_coer()
-            rust_msg = build_message_rust(msg)
-            checks.append(f"    check_oer(\"{name}\", &{rust_msg}, {bytes_to_rust_slice(coer)});")
+            checks.append(f"    check_oer(\"{name}\", &{build_message_rust(msg)}, {bytes_to_rust_slice(coer)});")
+            c_funcs.append(build_message_c_func(idx, name, msg, coer))
+            c_calls.append(f"    test_oer_{idx}();")
 
         main_rs = (
             "mod generated;\nuse generated::*;\nuse asn1_oer::{OerReader, OerWriter};\n"
@@ -162,7 +225,7 @@ def main() -> int:
             "    let enc = w.finish();\n"
             "    assert_eq!(enc, ref_b, \"{name}/COER: mismatch\\n  asn1x  : {}\\n  pycrate: {}\", hex(enc), hex(ref_b));\n"
             "}\nfn main() {\n" + "\n".join(checks)
-            + f"\n    println!(\"ALL {len(cases)} COER VECTORS MATCHED PYCRATE BYTE-FOR-BIT!\");\n}}\n"
+            + f"\n    println!(\"ALL {len(cases)} RUST COER VECTORS MATCHED PYCRATE BYTE-FOR-BIT!\");\n}}\n"
         )
         harness = tmp_path / "oer_harness"
         (harness / "src").mkdir(parents=True)
@@ -174,6 +237,38 @@ def main() -> int:
         (harness / "src" / "generated.rs").write_text(gen_rs, encoding="utf-8")
         (harness / "src" / "main.rs").write_text(main_rs, encoding="utf-8")
         subprocess.check_call(["cargo", "run", "--quiet"], cwd=harness)
+
+        c_dir = tmp_path / "c_oer_harness"
+        c_dir.mkdir()
+        shutil.copy2(C_OER_RUNTIME, c_dir / "asn1x_oer.h")
+        (c_dir / "sample_its_oer.h").write_text(gen_h, encoding="utf-8")
+        c_main = (
+            "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include \"sample_its_oer.h\"\n"
+            "static void check_c_oer(const char *name, const Message_oer_t *expected, const uint8_t *ref, size_t ref_len) {\n"
+            "    uint8_t out_buf[4096]; asn1x_oer_writer_t w; asn1x_ow_init(&w, out_buf, sizeof(out_buf));\n"
+            "    asn1x_oer_err_t err = Message_oer_encode(expected, &w);\n"
+            "    if (err != ASN1X_OER_OK || w.pos != ref_len || memcmp(out_buf, ref, ref_len) != 0) {\n"
+            "        fprintf(stderr, \"C COER %s encode mismatch (err=%d enc=%zu ref=%zu)\\n\", name, (int)err, w.pos, ref_len); exit(1); }\n"
+            "    Message_oer_t dec; memset(&dec, 0, sizeof(dec)); asn1x_oer_reader_t r; asn1x_or_init(&r, ref, ref_len);\n"
+            "    err = Message_oer_decode(&dec, &r);\n"
+            "    if (err != ASN1X_OER_OK) { fprintf(stderr, \"C COER %s decode err=%d\\n\", name, (int)err); exit(1); }\n"
+            "    uint8_t re[4096]; asn1x_ow_init(&w, re, sizeof(re)); err = Message_oer_encode(&dec, &w);\n"
+            "    if (err != ASN1X_OER_OK || w.pos != ref_len || memcmp(re, ref, ref_len) != 0) {\n"
+            "        fprintf(stderr, \"C COER %s roundtrip mismatch\\n\", name); exit(1); }\n"
+            "    if (strncmp(name, \"fuzz_\", 5) != 0) {\n"
+            "        for (size_t cut = 0U; cut < ref_len; cut++) { Message_oer_t t; memset(&t, 0, sizeof(t)); asn1x_or_init(&r, ref, cut); (void)Message_oer_decode(&t, &r); }\n"
+            "        uint8_t mut[4096];\n"
+            "        for (size_t bi = 0U; bi < ref_len; bi++) { memcpy(mut, ref, ref_len); mut[bi] ^= 0x5AU; Message_oer_t t; memset(&t, 0, sizeof(t)); asn1x_or_init(&r, mut, ref_len); (void)Message_oer_decode(&t, &r); }\n"
+            "    }\n}\n\n"
+            + "\n\n".join(c_funcs) + "\n\nint main(void) {\n" + "\n".join(c_calls)
+            + f"\n    puts(\"ALL {len(cases)} C99 COER VECTORS MATCHED PYCRATE BYTE-FOR-BIT (ASan+UBSan clean)!\");\n    return 0;\n}}\n"
+        )
+        (c_dir / "test_c99_oer.c").write_text(c_main, encoding="utf-8")
+        subprocess.check_call(
+            ["gcc", "-std=c99", "-Wall", "-Wextra", "-Werror", "-pedantic", "-fsanitize=address,undefined", "-O1", "test_c99_oer.c", "-o", "test_c99_oer"],
+            cwd=c_dir,
+        )
+        subprocess.check_call(["./test_c99_oer"], cwd=c_dir)
     return 0
 
 
