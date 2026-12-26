@@ -7,7 +7,7 @@ pub use c99::generate_c99_header;
 pub use c99_oer::generate_c99_oer_header;
 pub use oer::generate_rust_oer;
 
-use asn1_ast::{ExtItem, IntRange, Module, NamedNumber, TypeExpr};
+use asn1_ast::{Assignment, DefaultValue, ExtItem, Field, IntRange, Module, NamedNumber, TypeExpr};
 use std::fmt::Write;
 
 fn to_pascal_case(name: &str) -> String {
@@ -44,7 +44,10 @@ fn rust_type(ty: &TypeExpr) -> String {
         TypeExpr::Enumerated { .. } => "u128".to_owned(),
         TypeExpr::OctetString { .. } => "Vec<u8>".to_owned(),
         TypeExpr::BitString { .. } => "(Vec<u8>, usize)".to_owned(),
-        TypeExpr::Ia5String { .. } | TypeExpr::Utf8String { .. } => "String".to_owned(),
+        TypeExpr::Ia5String { .. }
+        | TypeExpr::Utf8String { .. }
+        | TypeExpr::VisibleString { .. }
+        | TypeExpr::PrintableString { .. } => "String".to_owned(),
         TypeExpr::SequenceOf { element, .. } => format!("Vec<{}>", rust_type(element)),
         TypeExpr::Reference(r) => to_pascal_case(r),
         TypeExpr::Sequence { .. } | TypeExpr::Choice { .. } => "()".to_owned(),
@@ -69,6 +72,78 @@ fn sorted_enum_items(items: &[NamedNumber]) -> Vec<(String, i128)> {
     resolved
 }
 
+fn resolve_named_value(items: &[NamedNumber], name: &str) -> Option<i128> {
+    let mut next_val: i128 = 0;
+    for item in items {
+        let v = item.value.unwrap_or(next_val);
+        next_val = v + 1;
+        if item.name == name {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn find_assignment<'a>(assignments: &'a [Assignment], name: &str) -> Option<&'a Assignment> {
+    assignments.iter().find(|a| a.name == name)
+}
+
+fn flatten_choice_extensions<'a>(extensions: &'a [ExtItem]) -> Vec<&'a Field> {
+    let mut out = Vec::new();
+    for ext in extensions {
+        match ext {
+            ExtItem::Single(f) => out.push(f),
+            ExtItem::Group(gf) => out.extend(gf.iter()),
+        }
+    }
+    out
+}
+
+fn rust_default_expr(ty: &TypeExpr, def: &DefaultValue, assignments: &[Assignment]) -> String {
+    match def {
+        DefaultValue::Bool(b) => if *b { "true".to_owned() } else { "false".to_owned() },
+        DefaultValue::Int(n) => format!("{n}i128"),
+        DefaultValue::Str(s) => format!("{s:?}.to_owned()"),
+        DefaultValue::Null => "()".to_owned(),
+        DefaultValue::Ident(ident) => match ty {
+            TypeExpr::Enumerated { items, .. } => {
+                let sorted = sorted_enum_items(items);
+                let idx = sorted.iter().position(|(n, _)| n == ident).unwrap_or(0);
+                format!("{idx}u128")
+            }
+            TypeExpr::Integer { named, .. } => {
+                let v = resolve_named_value(named, ident).unwrap_or(0);
+                format!("{v}i128")
+            }
+            TypeExpr::Reference(rname) => match find_assignment(assignments, rname).map(|a| &a.ty) {
+                Some(TypeExpr::Enumerated { .. }) => format!("{}::{}", to_pascal_case(rname), to_pascal_case(ident)),
+                Some(TypeExpr::Integer { named, .. }) => {
+                    let v = resolve_named_value(named, ident).unwrap_or(0);
+                    format!("{v}i128")
+                }
+                _ => format!("{}::{}", to_pascal_case(rname), to_pascal_case(ident)),
+            },
+            _ => to_pascal_case(ident),
+        },
+    }
+}
+
+fn rust_default_eq_expr(val_expr: &str, ty: &TypeExpr, def: &DefaultValue, assignments: &[Assignment]) -> String {
+    match def {
+        DefaultValue::Str(s) => format!("{val_expr}.as_str() == {s:?}"),
+        DefaultValue::Null => "true".to_owned(),
+        _ => format!("{val_expr} == {}", rust_default_expr(ty, def, assignments)),
+    }
+}
+
+fn rust_visible_check(bytes_expr: &str) -> String {
+    format!("{bytes_expr}.iter().all(|&b| (0x20u8..=0x7eu8).contains(&b))")
+}
+
+fn rust_printable_check(bytes_expr: &str) -> String {
+    format!("{bytes_expr}.iter().all(|&b| matches!(b, 0x20u8 | 0x27u8 | 0x28u8 | 0x29u8 | 0x2bu8 | 0x2cu8 | 0x2du8 | 0x2eu8 | 0x2fu8 | 0x30u8..=0x39u8 | 0x3au8 | 0x3du8 | 0x3fu8 | 0x41u8..=0x5au8 | 0x61u8..=0x7au8))")
+}
+
 fn emit_encode(out: &mut String, indent: &str, ty: &TypeExpr, val_ref: &str) {
     match ty {
         TypeExpr::Boolean => { let _ = writeln!(out, "{indent}w.write_bit(*{val_ref})?;"); }
@@ -81,6 +156,14 @@ fn emit_encode(out: &mut String, indent: &str, ty: &TypeExpr, val_ref: &str) {
         TypeExpr::OctetString { size } => { let _ = writeln!(out, "{indent}w.write_octet_string(rule, ({val_ref}).as_slice(), {})?;", size_constraint_expr(size)); }
         TypeExpr::BitString { size, named } => { let _ = writeln!(out, "{indent}w.write_bit_string(rule, ({val_ref}).0.as_slice(), ({val_ref}).1, {}, {})?;", size_constraint_expr(size), !named.is_empty()); }
         TypeExpr::Ia5String { size } => { let _ = writeln!(out, "{indent}w.write_ia5_string(rule, ({val_ref}).as_bytes(), {})?;", size_constraint_expr(size)); }
+        TypeExpr::VisibleString { size } => {
+            let _ = writeln!(out, "{indent}if !({}) {{ return Err(CodecError::ValueOutOfRange); }}", rust_visible_check(&format!("({val_ref}).as_bytes()")));
+            let _ = writeln!(out, "{indent}w.write_ia5_string(rule, ({val_ref}).as_bytes(), {})?;", size_constraint_expr(size));
+        }
+        TypeExpr::PrintableString { size } => {
+            let _ = writeln!(out, "{indent}if !({}) {{ return Err(CodecError::ValueOutOfRange); }}", rust_printable_check(&format!("({val_ref}).as_bytes()")));
+            let _ = writeln!(out, "{indent}w.write_ia5_string(rule, ({val_ref}).as_bytes(), {})?;", size_constraint_expr(size));
+        }
         TypeExpr::Utf8String { .. } => { let _ = writeln!(out, "{indent}w.write_utf8_string(rule, ({val_ref}).as_str())?;"); }
         TypeExpr::SequenceOf { size, element } => {
             let _ = writeln!(out, "{indent}w.write_sequence_of_len(rule, ({val_ref}).len(), {})?;", size_constraint_expr(size));
@@ -105,6 +188,8 @@ fn emit_decode_expr(ty: &TypeExpr) -> String {
         TypeExpr::OctetString { size } => format!("{{ let _hdr = r.read_octet_string_header(rule, {})?; let mut _buf = vec![0u8; _hdr.len]; r.read_octet_string_body(_hdr, &mut _buf)?; _buf }}", size_constraint_expr(size)),
         TypeExpr::BitString { size, .. } => format!("{{ let _hdr = r.read_bit_string_header(rule, {})?; let mut _buf = vec![0u8; _hdr.byte_len]; r.read_bit_string_body(_hdr, &mut _buf)?; (_buf, _hdr.bit_len) }}", size_constraint_expr(size)),
         TypeExpr::Ia5String { size } => format!("{{ let _hdr = r.read_ia5_string_header(rule, {})?; let mut _buf = vec![0u8; _hdr.len]; r.read_ia5_string_body(rule, _hdr, &mut _buf)?; String::from_utf8(_buf).map_err(|_| CodecError::NonCanonicalEncoding)? }}", size_constraint_expr(size)),
+        TypeExpr::VisibleString { size } => format!("{{ let _hdr = r.read_ia5_string_header(rule, {})?; let mut _buf = vec![0u8; _hdr.len]; r.read_ia5_string_body(rule, _hdr, &mut _buf)?; if !({}) {{ return Err(CodecError::NonCanonicalEncoding); }} String::from_utf8(_buf).map_err(|_| CodecError::NonCanonicalEncoding)? }}", size_constraint_expr(size), rust_visible_check("_buf")),
+        TypeExpr::PrintableString { size } => format!("{{ let _hdr = r.read_ia5_string_header(rule, {})?; let mut _buf = vec![0u8; _hdr.len]; r.read_ia5_string_body(rule, _hdr, &mut _buf)?; if !({}) {{ return Err(CodecError::NonCanonicalEncoding); }} String::from_utf8(_buf).map_err(|_| CodecError::NonCanonicalEncoding)? }}", size_constraint_expr(size), rust_printable_check("_buf")),
         TypeExpr::Utf8String { .. } => "{ let _len = r.read_utf8_string_len(rule)?; let mut _buf = vec![0u8; _len]; r.read_bytes_raw(&mut _buf)?; String::from_utf8(_buf).map_err(|_| CodecError::NonCanonicalEncoding)? }".to_owned(),
         TypeExpr::SequenceOf { size, element } => format!("{{ let _len = r.read_sequence_of_len(rule, {})?; let mut _items = Vec::with_capacity(_len); for _ in 0.._len {{ _items.push({}); }} _items }}", size_constraint_expr(size), emit_decode_expr(element)),
         TypeExpr::Reference(name) => format!("{}::decode(r, rule)?", to_pascal_case(name)),
@@ -112,10 +197,10 @@ fn emit_decode_expr(ty: &TypeExpr) -> String {
     }
 }
 
-fn emit_seq_struct(out: &mut String, ty_name: &str, fields: &[asn1_ast::Field], extensible: bool, extensions: &[ExtItem]) {
+fn emit_seq_struct(out: &mut String, ty_name: &str, fields: &[Field], extensible: bool, extensions: &[ExtItem], assignments: &[Assignment]) {
     for (i, ext) in extensions.iter().enumerate() {
         if let ExtItem::Group(gfields) = ext {
-            emit_seq_struct(out, &format!("{ty_name}Ext{i}"), gfields, false, &[]);
+            emit_seq_struct(out, &format!("{ty_name}Ext{i}"), gfields, false, &[], assignments);
         }
     }
     let _ = writeln!(out, "#[derive(Debug, Clone, PartialEq, Eq)]\npub struct {ty_name} {{");
@@ -143,12 +228,25 @@ fn emit_seq_struct(out: &mut String, ty_name: &str, fields: &[asn1_ast::Field], 
             let _ = writeln!(out, "        w.write_bit(_has_ext)?;");
         }
     }
-    for f in fields.iter().filter(|f| f.optional) { let _ = writeln!(out, "        w.write_bit(self.{}.is_some())?;", to_snake_case(&f.name)); }
+    for f in fields.iter().filter(|f| f.optional || f.default.is_some()) {
+        let fname = to_snake_case(&f.name);
+        if f.optional {
+            let _ = writeln!(out, "        w.write_bit(self.{fname}.is_some())?;");
+        } else if let Some(def) = &f.default {
+            let eq = rust_default_eq_expr(&format!("self.{fname}"), &f.ty, def, assignments);
+            let _ = writeln!(out, "        let _is_def_{fname} = {eq};");
+            let _ = writeln!(out, "        w.write_bit(!_is_def_{fname})?;");
+        }
+    }
     for f in fields {
         let fname = to_snake_case(&f.name);
         if f.optional {
             let _ = writeln!(out, "        if let Some(v) = &self.{fname} {{");
             emit_encode(out, "            ", &f.ty, "v");
+            let _ = writeln!(out, "        }}");
+        } else if f.default.is_some() {
+            let _ = writeln!(out, "        if !_is_def_{fname} {{");
+            emit_encode(out, "            ", &f.ty, &format!("&self.{fname}"));
             let _ = writeln!(out, "        }}");
         } else { emit_encode(out, "        ", &f.ty, &format!("&self.{fname}")); }
     }
@@ -170,7 +268,7 @@ fn emit_seq_struct(out: &mut String, ty_name: &str, fields: &[asn1_ast::Field], 
                 ExtItem::Group(_) => { let _ = writeln!(out, "                    v.encode(w, rule)?;"); }
             }
             let _ = writeln!(out, "                }}");
-            let _ = writeln!(out, "                w.write_open_type(rule, _ew.finish()?)?;");
+            let _ = writeln!(out, "                let _bytes = _ew.finish()?; if _bytes.is_empty() {{ w.write_open_type(rule, &[0u8])?; }} else {{ w.write_open_type(rule, _bytes)?; }}");
             let _ = writeln!(out, "            }}");
         }
         let _ = writeln!(out, "        }}");
@@ -178,11 +276,15 @@ fn emit_seq_struct(out: &mut String, ty_name: &str, fields: &[asn1_ast::Field], 
     let _ = writeln!(out, "        Ok(())\n    }}");
     let _ = writeln!(out, "    pub fn decode(r: &mut BitReader<'_>, rule: EncodingRule) -> Result<Self, CodecError> {{");
     if extensible { let _ = writeln!(out, "        let _ext_bit = r.read_bit()?;"); }
-    for f in fields.iter().filter(|f| f.optional) { let _ = writeln!(out, "        let _has_{} = r.read_bit()?;", to_snake_case(&f.name)); }
+    for f in fields.iter().filter(|f| f.optional || f.default.is_some()) { let _ = writeln!(out, "        let _has_{} = r.read_bit()?;", to_snake_case(&f.name)); }
     for f in fields {
         let fname = to_snake_case(&f.name);
         let dec = emit_decode_expr(&f.ty);
         if f.optional { let _ = writeln!(out, "        let {fname} = if _has_{fname} {{ Some({dec}) }} else {{ None }};"); }
+        else if let Some(def) = &f.default {
+            let def_expr = rust_default_expr(&f.ty, def, assignments);
+            let _ = writeln!(out, "        let {fname} = if _has_{fname} {{ {dec} }} else {{ {def_expr} }};");
+        }
         else { let _ = writeln!(out, "        let {fname} = {dec};"); }
     }
     for (i, e) in extensions.iter().enumerate() {
@@ -230,10 +332,11 @@ pub fn generate_rust_types(module: &Module) -> String {
     for assign in &module.assignments {
         let ty_name = to_pascal_case(&assign.name);
         match &assign.ty {
-            TypeExpr::Sequence { fields, extensible, extensions } => emit_seq_struct(&mut out, &ty_name, fields, *extensible, extensions),
-            TypeExpr::Choice { alternatives, extensible } => {
+            TypeExpr::Sequence { fields, extensible, extensions } => emit_seq_struct(&mut out, &ty_name, fields, *extensible, extensions, &module.assignments),
+            TypeExpr::Choice { alternatives, extensible, extensions } => {
+                let ext_alts = flatten_choice_extensions(extensions);
                 let _ = writeln!(out, "#[derive(Debug, Clone, PartialEq, Eq)]\npub enum {ty_name} {{");
-                for alt in alternatives {
+                for alt in alternatives.iter().chain(ext_alts.iter().copied()) {
                     let vname = to_pascal_case(&alt.name);
                     if matches!(alt.ty, TypeExpr::Null) { let _ = writeln!(out, "    {vname},"); } else { let _ = writeln!(out, "    {vname}({}),", rust_type(&alt.ty)); }
                 }
@@ -256,10 +359,43 @@ pub fn generate_rust_types(module: &Module) -> String {
                         let _ = writeln!(out, "                Ok(())\n            }}");
                     }
                 }
+                for (ext_idx, alt) in ext_alts.iter().enumerate() {
+                    let vname = to_pascal_case(&alt.name);
+                    if matches!(alt.ty, TypeExpr::Null) {
+                        let _ = writeln!(out, "            Self::{vname} => {{");
+                    } else {
+                        let _ = writeln!(out, "            Self::{vname}(v) => {{");
+                    }
+                    let _ = writeln!(out, "                w.write_bit(true)?;");
+                    let _ = writeln!(out, "                w.write_normally_small_nonneg(rule, {ext_idx})?;");
+                    let _ = writeln!(out, "                let mut _eb = [0u8; 512]; let mut _ew = BitWriter::new(&mut _eb);");
+                    if !matches!(alt.ty, TypeExpr::Null) {
+                        let _ = writeln!(out, "                {{ let w = &mut _ew;");
+                        emit_encode(&mut out, "                    ", &alt.ty, "v");
+                        let _ = writeln!(out, "                }}");
+                    }
+                    let _ = writeln!(out, "                let _bytes = _ew.finish()?; if _bytes.is_empty() {{ w.write_open_type(rule, &[0u8])?; }} else {{ w.write_open_type(rule, _bytes)?; }}");
+                    let _ = writeln!(out, "                Ok(())\n            }}");
+                }
                 if *extensible { let _ = writeln!(out, "            Self::UnknownExtension(_) => Err(CodecError::UnsupportedExtension),"); }
                 let _ = writeln!(out, "        }}\n    }}");
                 let _ = writeln!(out, "    pub fn decode(r: &mut BitReader<'_>, rule: EncodingRule) -> Result<Self, CodecError> {{");
-                if *extensible { let _ = writeln!(out, "        if r.read_bit()? {{ let ext_idx = r.read_normally_small_nonneg(rule)?; r.skip_open_type(rule)?; return Ok(Self::UnknownExtension(ext_idx)); }}"); }
+                if *extensible {
+                    let _ = writeln!(out, "        if r.read_bit()? {{");
+                    let _ = writeln!(out, "            let ext_idx = r.read_normally_small_nonneg(rule)?;");
+                    let _ = writeln!(out, "            return match ext_idx {{");
+                    for (ext_idx, alt) in ext_alts.iter().enumerate() {
+                        let vname = to_pascal_case(&alt.name);
+                        if matches!(alt.ty, TypeExpr::Null) {
+                            let _ = writeln!(out, "                {ext_idx} => {{ let _ol = r.read_length_determinant(rule)?; let mut _ob = vec![0u8; _ol]; r.read_bytes_raw(&mut _ob)?; Ok(Self::{vname}) }}");
+                        } else {
+                            let _ = writeln!(out, "                {ext_idx} => {{ let _ol = r.read_length_determinant(rule)?; let mut _ob = vec![0u8; _ol]; r.read_bytes_raw(&mut _ob)?; let mut _or = BitReader::new(&_ob); let r = &mut _or; Ok(Self::{vname}({})) }}", emit_decode_expr(&alt.ty));
+                        }
+                    }
+                    let _ = writeln!(out, "                _ => {{ r.skip_open_type(rule)?; Ok(Self::UnknownExtension(ext_idx)) }}");
+                    let _ = writeln!(out, "            }};");
+                    let _ = writeln!(out, "        }}");
+                }
                 let _ = writeln!(out, "        match r.read_constrained_int(rule, 0, {last_idx})? {{");
                 for (idx, alt) in alternatives.iter().enumerate() {
                     let vname = to_pascal_case(&alt.name);
@@ -304,7 +440,7 @@ pub fn generate_rust_types(module: &Module) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use asn1_ast::{Assignment, Field, TaggingMode};
+    use asn1_ast::TaggingMode;
 
     #[test]
     fn emits_extension_group_and_open_type() {
@@ -316,10 +452,10 @@ mod tests {
                 name: "Msg".to_owned(),
                 ty: TypeExpr::Sequence {
                     extensible: true,
-                    fields: vec![Field { name: "id".to_owned(), ty: TypeExpr::Integer { range: Some(IntRange { min: 0, max: 255, extensible: false }), named: Vec::new() }, optional: false }],
+                    fields: vec![Field { name: "id".to_owned(), ty: TypeExpr::Integer { range: Some(IntRange { min: 0, max: 255, extensible: false }), named: Vec::new() }, optional: false, default: None }],
                     extensions: vec![
-                        ExtItem::Single(Field { name: "v2Tag".to_owned(), ty: TypeExpr::Boolean, optional: true }),
-                        ExtItem::Group(vec![Field { name: "gA".to_owned(), ty: TypeExpr::Boolean, optional: false }]),
+                        ExtItem::Single(Field { name: "v2Tag".to_owned(), ty: TypeExpr::Boolean, optional: true, default: None }),
+                        ExtItem::Group(vec![Field { name: "gA".to_owned(), ty: TypeExpr::Boolean, optional: false, default: None }]),
                     ],
                 },
             }],
@@ -328,5 +464,46 @@ mod tests {
         assert!(code.contains("pub struct MsgExt1"));
         assert!(code.contains("write_open_type"));
         assert!(code.contains("pub v2_tag: Option<bool>"));
+    }
+
+    #[test]
+    fn emits_defaults_strings_and_choice_extensions() {
+        let module = Module {
+            name: "Demo8".to_owned(),
+            tagging: TaggingMode::Automatic,
+            extensibility_implied: false,
+            assignments: vec![
+                Assignment {
+                    name: "Msg".to_owned(),
+                    ty: TypeExpr::Sequence {
+                        extensible: false,
+                        fields: vec![
+                            Field { name: "flag".to_owned(), ty: TypeExpr::Boolean, optional: false, default: Some(DefaultValue::Bool(true)) },
+                            Field { name: "label".to_owned(), ty: TypeExpr::VisibleString { size: None }, optional: false, default: Some(DefaultValue::Str("ok".to_owned())) },
+                            Field { name: "code".to_owned(), ty: TypeExpr::PrintableString { size: None }, optional: false, default: None },
+                        ],
+                        extensions: Vec::new(),
+                    },
+                },
+                Assignment {
+                    name: "Pick".to_owned(),
+                    ty: TypeExpr::Choice {
+                        extensible: true,
+                        alternatives: vec![Field { name: "a".to_owned(), ty: TypeExpr::Boolean, optional: false, default: None }],
+                        extensions: vec![
+                            ExtItem::Single(Field { name: "b".to_owned(), ty: TypeExpr::Null, optional: false, default: None }),
+                            ExtItem::Group(vec![Field { name: "c".to_owned(), ty: TypeExpr::Boolean, optional: false, default: None }]),
+                        ],
+                    },
+                },
+            ],
+        };
+        let code = generate_rust_types(&module);
+        assert!(code.contains("let _is_def_flag = self.flag == true;"));
+        assert!(code.contains("let _is_def_label = self.label.as_str() == \"ok\";"));
+        assert!(code.contains("0x20u8..=0x7eu8"));
+        assert!(code.contains("Self::B => {"));
+        assert!(code.contains("Self::C(v) => {"));
+        assert!(code.contains("write_normally_small_nonneg(rule, 1)"));
     }
 }
