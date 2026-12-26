@@ -1,7 +1,9 @@
-//! Rust and zero-allocation ISO C99 code generators for ITU-T X.691 (UPER & APER).
+//! Rust (UPER/APER/COER) and zero-allocation ISO C99 (UPER/APER) code generators.
 
 pub mod c99;
+pub mod oer;
 pub use c99::generate_c99_header;
+pub use oer::generate_rust_oer;
 
 use asn1_ast::{IntRange, Module, NamedNumber, TypeExpr};
 use std::fmt::Write;
