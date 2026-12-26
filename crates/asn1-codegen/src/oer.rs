@@ -39,10 +39,11 @@ fn rust_type(ty: &TypeExpr) -> String {
         TypeExpr::Ia5String { .. }
         | TypeExpr::Utf8String { .. }
         | TypeExpr::VisibleString { .. }
-        | TypeExpr::PrintableString { .. } => "String".to_owned(),
-        TypeExpr::SequenceOf { element, .. } => format!("Vec<{}>", rust_type(element)),
+        | TypeExpr::PrintableString { .. }
+        | TypeExpr::NumericString { .. } => "String".to_owned(),
+        TypeExpr::SequenceOf { element, .. } | TypeExpr::SetOf { element, .. } => format!("Vec<{}>", rust_type(element)),
         TypeExpr::Reference(r) => to_pascal_case(r),
-        TypeExpr::Sequence { .. } | TypeExpr::Choice { .. } => "()".to_owned(),
+        TypeExpr::Sequence { .. } | TypeExpr::Set { .. } | TypeExpr::Choice { .. } => "()".to_owned(),
     }
 }
 
@@ -133,6 +134,17 @@ fn rust_printable_check(bytes_expr: &str) -> String {
     format!("{bytes_expr}.iter().all(|&b| matches!(b, 0x20u8 | 0x27u8 | 0x28u8 | 0x29u8 | 0x2bu8 | 0x2cu8 | 0x2du8 | 0x2eu8 | 0x2fu8 | 0x30u8..=0x39u8 | 0x3au8 | 0x3du8 | 0x3fu8 | 0x41u8..=0x5au8 | 0x61u8..=0x7au8))")
 }
 
+fn rust_numeric_check(bytes_expr: &str) -> String {
+    format!("{bytes_expr}.iter().all(|&b| b == 0x20u8 || (0x30u8..=0x39u8).contains(&b))")
+}
+
+fn rust_from_check(bytes_expr: &str, from: &Option<Vec<u8>>) -> Option<String> {
+    from.as_ref().map(|alpha| {
+        let items: Vec<String> = alpha.iter().map(|b| format!("0x{b:02x}u8")).collect();
+        format!("{bytes_expr}.iter().all(|b| [{}].binary_search(b).is_ok())", items.join(", "))
+    })
+}
+
 fn emit_oer_encode(out: &mut String, indent: &str, ty: &TypeExpr, val_ref: &str) {
     match ty {
         TypeExpr::Boolean => { let _ = writeln!(out, "{indent}w.write_bool(*{val_ref})?;"); }
@@ -141,17 +153,35 @@ fn emit_oer_encode(out: &mut String, indent: &str, ty: &TypeExpr, val_ref: &str)
         TypeExpr::Integer { range: None, .. } => { let _ = writeln!(out, "{indent}w.write_var_signed_int(*{val_ref})?;"); }
         TypeExpr::OctetString { size } => { let _ = writeln!(out, "{indent}w.write_octet_string(({val_ref}).as_slice(), {:?})?;", fixed_size(size)); }
         TypeExpr::BitString { size, .. } => { let _ = writeln!(out, "{indent}w.write_bit_string(({val_ref}).0.as_slice(), ({val_ref}).1, {:?})?;", fixed_size(size)); }
-        TypeExpr::Ia5String { size } => { let _ = writeln!(out, "{indent}w.write_octet_string(({val_ref}).as_bytes(), {:?})?;", fixed_size(size)); }
-        TypeExpr::VisibleString { size } => {
-            let _ = writeln!(out, "{indent}if !({}) {{ return Err(OerError::ValueOutOfRange); }}", rust_visible_check(&format!("({val_ref}).as_bytes()")));
+        TypeExpr::Ia5String { size, from } => {
+            if let Some(chk) = rust_from_check(&format!("({val_ref}).as_bytes()"), from) {
+                let _ = writeln!(out, "{indent}if !({chk}) {{ return Err(OerError::ValueOutOfRange); }}");
+            }
             let _ = writeln!(out, "{indent}w.write_octet_string(({val_ref}).as_bytes(), {:?})?;", fixed_size(size));
         }
-        TypeExpr::PrintableString { size } => {
+        TypeExpr::VisibleString { size, from } => {
+            let _ = writeln!(out, "{indent}if !({}) {{ return Err(OerError::ValueOutOfRange); }}", rust_visible_check(&format!("({val_ref}).as_bytes()")));
+            if let Some(chk) = rust_from_check(&format!("({val_ref}).as_bytes()"), from) {
+                let _ = writeln!(out, "{indent}if !({chk}) {{ return Err(OerError::ValueOutOfRange); }}");
+            }
+            let _ = writeln!(out, "{indent}w.write_octet_string(({val_ref}).as_bytes(), {:?})?;", fixed_size(size));
+        }
+        TypeExpr::PrintableString { size, from } => {
             let _ = writeln!(out, "{indent}if !({}) {{ return Err(OerError::ValueOutOfRange); }}", rust_printable_check(&format!("({val_ref}).as_bytes()")));
+            if let Some(chk) = rust_from_check(&format!("({val_ref}).as_bytes()"), from) {
+                let _ = writeln!(out, "{indent}if !({chk}) {{ return Err(OerError::ValueOutOfRange); }}");
+            }
+            let _ = writeln!(out, "{indent}w.write_octet_string(({val_ref}).as_bytes(), {:?})?;", fixed_size(size));
+        }
+        TypeExpr::NumericString { size, from } => {
+            let _ = writeln!(out, "{indent}if !({}) {{ return Err(OerError::ValueOutOfRange); }}", rust_numeric_check(&format!("({val_ref}).as_bytes()")));
+            if let Some(chk) = rust_from_check(&format!("({val_ref}).as_bytes()"), from) {
+                let _ = writeln!(out, "{indent}if !({chk}) {{ return Err(OerError::ValueOutOfRange); }}");
+            }
             let _ = writeln!(out, "{indent}w.write_octet_string(({val_ref}).as_bytes(), {:?})?;", fixed_size(size));
         }
         TypeExpr::Utf8String { .. } => { let _ = writeln!(out, "{indent}w.write_octet_string(({val_ref}).as_bytes(), None)?;"); }
-        TypeExpr::SequenceOf { element, .. } => {
+        TypeExpr::SequenceOf { element, .. } | TypeExpr::SetOf { element, .. } => {
             let _ = writeln!(out, "{indent}w.write_sequence_of_len(({val_ref}).len())?;");
             let _ = writeln!(out, "{indent}for item in ({val_ref}).iter() {{");
             emit_oer_encode(out, &format!("{indent}    "), element, "item");
@@ -160,6 +190,15 @@ fn emit_oer_encode(out: &mut String, indent: &str, ty: &TypeExpr, val_ref: &str)
         TypeExpr::Reference(_) => { let _ = writeln!(out, "{indent}({val_ref}).encode_oer(w)?;"); }
         _ => { let _ = writeln!(out, "{indent}return Err(OerError::UnsupportedLength);"); }
     }
+}
+
+fn emit_oer_str_decode(size: &Option<IntRange>, checks: Vec<String>) -> String {
+    let read_part = match fixed_size(size) {
+        Some(n) => format!("let mut _b = vec![0u8; {n}]; r.read_bytes(&mut _b)?;"),
+        None => "let _l = r.read_length()?; let mut _b = vec![0u8; _l]; r.read_bytes(&mut _b)?;".to_owned(),
+    };
+    let chk_part: String = checks.into_iter().map(|c| format!(" if !({c}) {{ return Err(OerError::NonCanonicalEncoding); }}")).collect();
+    format!("{{ {read_part}{chk_part} String::from_utf8(_b).map_err(|_| OerError::NonCanonicalEncoding)? }}")
 }
 
 fn emit_oer_decode_expr(ty: &TypeExpr) -> String {
@@ -176,20 +215,28 @@ fn emit_oer_decode_expr(ty: &TypeExpr) -> String {
             Some(n) => format!("{{ let mut _b = vec![0u8; {}]; r.read_bytes(&mut _b)?; (_b, {n}) }}", (n + 7) / 8),
             None => "{ let _l = r.read_length()?; if _l == 0 { return Err(OerError::NonCanonicalEncoding); } let _u = r.read_u8()? as usize; if _u > 7 { return Err(OerError::NonCanonicalEncoding); } let _nb = _l - 1; let mut _b = vec![0u8; _nb]; r.read_bytes(&mut _b)?; let _bl = (_nb * 8).checked_sub(_u).ok_or(OerError::NonCanonicalEncoding)?; (_b, _bl) }".to_owned(),
         },
-        TypeExpr::Ia5String { size } => match fixed_size(size) {
-            Some(n) => format!("{{ let mut _b = vec![0u8; {n}]; r.read_bytes(&mut _b)?; String::from_utf8(_b).map_err(|_| OerError::NonCanonicalEncoding)? }}"),
-            None => "{ let _l = r.read_length()?; let mut _b = vec![0u8; _l]; r.read_bytes(&mut _b)?; String::from_utf8(_b).map_err(|_| OerError::NonCanonicalEncoding)? }".to_owned(),
-        },
-        TypeExpr::VisibleString { size } => match fixed_size(size) {
-            Some(n) => format!("{{ let mut _b = vec![0u8; {n}]; r.read_bytes(&mut _b)?; if !({}) {{ return Err(OerError::NonCanonicalEncoding); }} String::from_utf8(_b).map_err(|_| OerError::NonCanonicalEncoding)? }}", rust_visible_check("_b")),
-            None => format!("{{ let _l = r.read_length()?; let mut _b = vec![0u8; _l]; r.read_bytes(&mut _b)?; if !({}) {{ return Err(OerError::NonCanonicalEncoding); }} String::from_utf8(_b).map_err(|_| OerError::NonCanonicalEncoding)? }}", rust_visible_check("_b")),
-        },
-        TypeExpr::PrintableString { size } => match fixed_size(size) {
-            Some(n) => format!("{{ let mut _b = vec![0u8; {n}]; r.read_bytes(&mut _b)?; if !({}) {{ return Err(OerError::NonCanonicalEncoding); }} String::from_utf8(_b).map_err(|_| OerError::NonCanonicalEncoding)? }}", rust_printable_check("_b")),
-            None => format!("{{ let _l = r.read_length()?; let mut _b = vec![0u8; _l]; r.read_bytes(&mut _b)?; if !({}) {{ return Err(OerError::NonCanonicalEncoding); }} String::from_utf8(_b).map_err(|_| OerError::NonCanonicalEncoding)? }}", rust_printable_check("_b")),
-        },
+        TypeExpr::Ia5String { size, from } => {
+            let mut checks = Vec::new();
+            if let Some(fc) = rust_from_check("_b", from) { checks.push(fc); }
+            emit_oer_str_decode(size, checks)
+        }
+        TypeExpr::VisibleString { size, from } => {
+            let mut checks = vec![rust_visible_check("_b")];
+            if let Some(fc) = rust_from_check("_b", from) { checks.push(fc); }
+            emit_oer_str_decode(size, checks)
+        }
+        TypeExpr::PrintableString { size, from } => {
+            let mut checks = vec![rust_printable_check("_b")];
+            if let Some(fc) = rust_from_check("_b", from) { checks.push(fc); }
+            emit_oer_str_decode(size, checks)
+        }
+        TypeExpr::NumericString { size, from } => {
+            let mut checks = vec![rust_numeric_check("_b")];
+            if let Some(fc) = rust_from_check("_b", from) { checks.push(fc); }
+            emit_oer_str_decode(size, checks)
+        }
         TypeExpr::Utf8String { .. } => "{ let _l = r.read_length()?; let mut _b = vec![0u8; _l]; r.read_bytes(&mut _b)?; String::from_utf8(_b).map_err(|_| OerError::NonCanonicalEncoding)? }".to_owned(),
-        TypeExpr::SequenceOf { element, .. } => format!("{{ let _n = r.read_sequence_of_len()?; let mut _items = Vec::with_capacity(_n); for _ in 0.._n {{ _items.push({}); }} _items }}", emit_oer_decode_expr(element)),
+        TypeExpr::SequenceOf { element, .. } | TypeExpr::SetOf { element, .. } => format!("{{ let _n = r.read_sequence_of_len()?; let mut _items = Vec::with_capacity(_n); for _ in 0.._n {{ _items.push({}); }} _items }}", emit_oer_decode_expr(element)),
         TypeExpr::Reference(name) => format!("{}::decode_oer(r)?", to_pascal_case(name)),
         _ => "return Err(OerError::UnsupportedLength)".to_owned(),
     }
@@ -337,7 +384,9 @@ pub fn generate_rust_oer(module: &Module) -> String {
     for assign in &module.assignments {
         let ty_name = to_pascal_case(&assign.name);
         match &assign.ty {
-            TypeExpr::Sequence { fields, extensible, extensions } => emit_seq_oer(&mut out, &ty_name, fields, *extensible, extensions, &module.assignments),
+            TypeExpr::Sequence { fields, extensible, extensions } | TypeExpr::Set { fields, extensible, extensions } => {
+                emit_seq_oer(&mut out, &ty_name, fields, *extensible, extensions, &module.assignments);
+            }
             TypeExpr::Choice { alternatives, extensible, extensions } => {
                 let ext_alts = flatten_choice_extensions(extensions);
                 let _ = writeln!(out, "#[derive(Debug, Clone, PartialEq, Eq)]\npub enum {ty_name} {{");
@@ -399,7 +448,7 @@ pub fn generate_rust_oer(module: &Module) -> String {
                 if *extensible { let _ = writeln!(out, "    UnknownExtension(i128),"); }
                 let _ = writeln!(out, "}}\nimpl {ty_name} {{\n    pub fn encode_oer(&self, w: &mut OerWriter<'_>) -> Result<(), OerError> {{\n        match self {{");
                 for (name, val) in &vals { let _ = writeln!(out, "            Self::{} => w.write_enumerated({val}),", to_pascal_case(name)); }
-                if *extensible { let _ = writeln!(out, "            Self::UnknownExtension(v) => w.write_enumerated(*v),",); }
+                if *extensible { let _ = writeln!(out, "            Self::UnknownExtension(v) => w.write_enumerated(*v),"); }
                 let _ = writeln!(out, "        }}\n    }}\n    pub fn decode_oer(r: &mut OerReader<'_>) -> Result<Self, OerError> {{\n        match r.read_enumerated()? {{");
                 for (name, val) in &vals { let _ = writeln!(out, "            {val} => Ok(Self::{}),", to_pascal_case(name)); }
                 if *extensible { let _ = writeln!(out, "            v => Ok(Self::UnknownExtension(v)),"); } else { let _ = writeln!(out, "            _ => Err(OerError::ValueOutOfRange),"); }
@@ -433,8 +482,8 @@ mod tests {
                         extensible: false,
                         fields: vec![
                             Field { name: "flag".to_owned(), ty: TypeExpr::Boolean, optional: false, default: Some(DefaultValue::Bool(true)) },
-                            Field { name: "label".to_owned(), ty: TypeExpr::VisibleString { size: None }, optional: false, default: Some(DefaultValue::Str("ok".to_owned())) },
-                            Field { name: "code".to_owned(), ty: TypeExpr::PrintableString { size: None }, optional: false, default: None },
+                            Field { name: "label".to_owned(), ty: TypeExpr::VisibleString { size: None, from: None }, optional: false, default: Some(DefaultValue::Str("ok".to_owned())) },
+                            Field { name: "code".to_owned(), ty: TypeExpr::PrintableString { size: None, from: None }, optional: false, default: None },
                         ],
                         extensions: Vec::new(),
                     },
@@ -458,5 +507,25 @@ mod tests {
         assert!(code.contains("0x20u8..=0x7eu8"));
         assert!(code.contains("w.write_choice_ctx_tag(1)?; w.write_length(0)?;"));
         assert!(code.contains("w.write_choice_ctx_tag(2)?;"));
+    }
+
+    #[test]
+    fn emits_oer_numeric_from_and_set() {
+        let module = Module {
+            name: "Demo9Oer".to_owned(),
+            tagging: TaggingMode::Automatic,
+            extensibility_implied: false,
+            assignments: vec![
+                Assignment { name: "Pin".to_owned(), ty: TypeExpr::NumericString { size: Some(IntRange { min: 1, max: 8, extensible: false }), from: None } },
+                Assignment { name: "Hex".to_owned(), ty: TypeExpr::Ia5String { size: Some(IntRange { min: 2, max: 4, extensible: false }), from: Some(b"0123456789ABCDEF".to_vec()) } },
+                Assignment { name: "BoxSet".to_owned(), ty: TypeExpr::Set { extensible: false, fields: vec![Field { name: "a".to_owned(), ty: TypeExpr::Boolean, optional: false, default: None }], extensions: Vec::new() } },
+                Assignment { name: "FlagSet".to_owned(), ty: TypeExpr::SetOf { size: Some(IntRange { min: 1, max: 4, extensible: false }), element: Box::new(TypeExpr::Boolean) } },
+            ],
+        };
+        let code = generate_rust_oer(&module);
+        assert!(code.contains("0x30u8..=0x39u8"));
+        assert!(code.contains("binary_search"));
+        assert!(code.contains("pub struct BoxSet"));
+        assert!(code.contains("pub struct FlagSet(pub Vec<bool>);"));
     }
 }
