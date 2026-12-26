@@ -1,4 +1,7 @@
-//! Rust encoder/decoder code generator for ITU-T X.691 (UPER & APER).
+//! Rust and zero-allocation ISO C99 code generators for ITU-T X.691 (UPER & APER).
+
+pub mod c99;
+pub use c99::generate_c99_header;
 
 use asn1_ast::{IntRange, Module, NamedNumber, TypeExpr};
 use std::fmt::Write;

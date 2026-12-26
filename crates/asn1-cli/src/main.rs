@@ -1,5 +1,5 @@
 use asn1_codec_core::{BitReader, BitWriter, EncodingRule};
-use asn1_codegen::generate_rust_types;
+use asn1_codegen::{generate_c99_header, generate_rust_types};
 use asn1_parser::parse_module;
 use std::{env, fs, process};
 
@@ -27,6 +27,17 @@ fn run_selftest() {
     println!("selftest: OK");
 }
 
+fn read_and_parse(path: &str) -> asn1_ast::Module {
+    let src = fs::read_to_string(path).unwrap_or_else(|e| {
+        eprintln!("failed to read {path}: {e}");
+        process::exit(1);
+    });
+    parse_module(&src).unwrap_or_else(|e| {
+        eprintln!("parse error: {e}");
+        process::exit(1);
+    })
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     match args.get(1).map(String::as_str) {
@@ -36,21 +47,10 @@ fn main() {
                 eprintln!("usage: asn1x parse <file.asn>");
                 process::exit(2);
             });
-            let src = fs::read_to_string(path).unwrap_or_else(|e| {
-                eprintln!("failed to read {path}: {e}");
-                process::exit(1);
-            });
-            match parse_module(&src) {
-                Ok(m) => {
-                    println!("module {} ({} assignments)", m.name, m.assignments.len());
-                    for a in &m.assignments {
-                        println!("  - {}", a.name);
-                    }
-                }
-                Err(e) => {
-                    eprintln!("parse error: {e}");
-                    process::exit(1);
-                }
+            let m = read_and_parse(path);
+            println!("module {} ({} assignments)", m.name, m.assignments.len());
+            for a in &m.assignments {
+                println!("  - {}", a.name);
             }
         }
         Some("gen") => {
@@ -58,20 +58,17 @@ fn main() {
                 eprintln!("usage: asn1x gen <file.asn>");
                 process::exit(2);
             });
-            let src = fs::read_to_string(path).unwrap_or_else(|e| {
-                eprintln!("failed to read {path}: {e}");
-                process::exit(1);
+            print!("{}", generate_rust_types(&read_and_parse(path)));
+        }
+        Some("gen-c") => {
+            let path = args.get(2).unwrap_or_else(|| {
+                eprintln!("usage: asn1x gen-c <file.asn>");
+                process::exit(2);
             });
-            match parse_module(&src) {
-                Ok(m) => print!("{}", generate_rust_types(&m)),
-                Err(e) => {
-                    eprintln!("parse error: {e}");
-                    process::exit(1);
-                }
-            }
+            print!("{}", generate_c99_header(&read_and_parse(path)));
         }
         _ => {
-            eprintln!("asn1x commands:\n  asn1x selftest\n  asn1x parse <file.asn>\n  asn1x gen <file.asn>");
+            eprintln!("asn1x commands:\n  asn1x selftest\n  asn1x parse <file.asn>\n  asn1x gen <file.asn>\n  asn1x gen-c <file.asn>");
             process::exit(2);
         }
     }
