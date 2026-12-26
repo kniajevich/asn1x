@@ -35,3 +35,5 @@ jobs:
         run: python3 scripts/diff_test_oer.py
       - name: Run SEQUENCE extensions & [[ ... ]] test (Rust + C99)
         run: python3 scripts/diff_test_ext.py
+      - name: Run bundle8 test (DEFAULT, Visible/PrintableString, CHOICE ext)
+        run: python3 scripts/diff_test_bundle8.py
