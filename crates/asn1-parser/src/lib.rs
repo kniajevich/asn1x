@@ -1,7 +1,7 @@
 //! Lexer and recursive-descent parser for ITU-T X.680 ASN.1.
 
 use asn1_ast::{
-    Assignment, ExtItem, Field, IntRange, Module, NamedNumber, TaggingMode, TypeExpr,
+    Assignment, DefaultValue, ExtItem, Field, IntRange, Module, NamedNumber, TaggingMode, TypeExpr,
 };
 use std::fmt;
 
@@ -24,6 +24,7 @@ impl std::error::Error for ParseError {}
 enum TokenKind {
     Ident(String),
     Number(i128),
+    Str(String),
     Assign,
     LBrace,
     RBrace,
@@ -99,6 +100,27 @@ impl<'a> Lexer<'a> {
                     self.bump(); self.bump(); self.bump(); TokenKind::Ellipsis
                 }
                 b'.' if self.peek_at(1) == Some(b'.') => { self.bump(); self.bump(); TokenKind::DotDot }
+                b'"' => {
+                    self.bump();
+                    let mut bytes = Vec::new();
+                    loop {
+                        match self.bump() {
+                            Some(b'"') => {
+                                if self.peek() == Some(b'"') {
+                                    self.bump();
+                                    bytes.push(b'"');
+                                } else {
+                                    break;
+                                }
+                            }
+                            Some(ch) => bytes.push(ch),
+                            None => return Err(self.err("unterminated string literal")),
+                        }
+                    }
+                    let s = String::from_utf8(bytes)
+                        .map_err(|_| self.err("invalid UTF-8 in string literal"))?;
+                    TokenKind::Str(s)
+                }
                 b'-' if self.peek_at(1).is_some_and(|n| n.is_ascii_digit()) => {
                     let start = self.pos; self.bump();
                     while self.peek().is_some_and(|c| c.is_ascii_digit()) { self.bump(); }
@@ -215,11 +237,29 @@ impl Parser {
         Ok((items, ext))
     }
 
+    fn parse_default_value(&mut self) -> Result<DefaultValue, ParseError> {
+        if self.eat_keyword("TRUE") { return Ok(DefaultValue::Bool(true)); }
+        if self.eat_keyword("FALSE") { return Ok(DefaultValue::Bool(false)); }
+        if self.eat_keyword("NULL") { return Ok(DefaultValue::Null); }
+        match self.peek().kind.clone() {
+            TokenKind::Number(n) => { self.bump(); Ok(DefaultValue::Int(n)) }
+            TokenKind::Str(s) => { self.bump(); Ok(DefaultValue::Str(s)) }
+            TokenKind::Ident(s) => { self.bump(); Ok(DefaultValue::Ident(s)) }
+            _ => Err(self.err("expected DEFAULT value literal")),
+        }
+    }
+
     fn parse_field(&mut self) -> Result<Field, ParseError> {
         let name = self.expect_ident()?;
         let ty = self.parse_type()?;
-        let optional = self.eat_keyword("OPTIONAL");
-        Ok(Field { name, ty, optional })
+        let (optional, default) = if self.eat_keyword("OPTIONAL") {
+            (true, None)
+        } else if self.eat_keyword("DEFAULT") {
+            (false, Some(self.parse_default_value()?))
+        } else {
+            (false, None)
+        };
+        Ok(Field { name, ty, optional, default })
     }
 
     fn parse_field_list(&mut self) -> Result<(Vec<Field>, bool, Vec<ExtItem>), ParseError> {
@@ -266,7 +306,9 @@ impl Parser {
         }
         if self.eat_keyword("IA5String") { return Ok(TypeExpr::Ia5String { size: self.parse_size_constraint()? }); }
         if self.eat_keyword("UTF8String") { return Ok(TypeExpr::Utf8String { size: self.parse_size_constraint()? }); }
-        if self.eat_keyword("CHOICE") { let (alternatives, extensible, _) = self.parse_field_list()?; return Ok(TypeExpr::Choice { alternatives, extensible }); }
+        if self.eat_keyword("VisibleString") { return Ok(TypeExpr::VisibleString { size: self.parse_size_constraint()? }); }
+        if self.eat_keyword("PrintableString") { return Ok(TypeExpr::PrintableString { size: self.parse_size_constraint()? }); }
+        if self.eat_keyword("CHOICE") { let (alternatives, extensible, extensions) = self.parse_field_list()?; return Ok(TypeExpr::Choice { alternatives, extensible, extensions }); }
         if self.eat_keyword("SEQUENCE") {
             let size = self.parse_size_constraint()?;
             if self.eat_keyword("OF") { return Ok(TypeExpr::SequenceOf { size, element: Box::new(self.parse_type()?) }); }
@@ -309,6 +351,57 @@ mod tests {
                 assert!(matches!(&extensions[1], ExtItem::Group(g) if g.len() == 2));
             }
             other => panic!("expected Sequence, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_defaults_strings_and_choice_extensions() {
+        let src = r#"
+            Demo8 DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+            Mode ::= ENUMERATED { low, high }
+            Msg ::= SEQUENCE {
+                flag BOOLEAN DEFAULT TRUE,
+                count INTEGER (0..255) DEFAULT 42,
+                mode Mode DEFAULT low,
+                label VisibleString (SIZE (1..16)) DEFAULT "ok",
+                code PrintableString (SIZE (1..8)) DEFAULT "ABC",
+                quote UTF8String DEFAULT "hi""!",
+                marker NULL DEFAULT NULL
+            }
+            Pick ::= CHOICE {
+                a INTEGER (0..255),
+                ...,
+                b BOOLEAN,
+                [[ c IA5String (SIZE (1..8)), d NULL ]],
+                ...
+            }
+            END
+        "#;
+        let m = parse_module(src).expect("parse failed");
+        match &m.assignments[1].ty {
+            TypeExpr::Sequence { fields, .. } => {
+                assert_eq!(fields.len(), 7);
+                assert_eq!(fields[0].default, Some(DefaultValue::Bool(true)));
+                assert_eq!(fields[1].default, Some(DefaultValue::Int(42)));
+                assert_eq!(fields[2].default, Some(DefaultValue::Ident("low".to_owned())));
+                assert_eq!(fields[3].default, Some(DefaultValue::Str("ok".to_owned())));
+                assert_eq!(fields[4].default, Some(DefaultValue::Str("ABC".to_owned())));
+                assert_eq!(fields[5].default, Some(DefaultValue::Str("hi\"!".to_owned())));
+                assert_eq!(fields[6].default, Some(DefaultValue::Null));
+                assert!(matches!(fields[3].ty, TypeExpr::VisibleString { .. }));
+                assert!(matches!(fields[4].ty, TypeExpr::PrintableString { .. }));
+            }
+            other => panic!("expected Sequence, got {other:?}"),
+        }
+        match &m.assignments[2].ty {
+            TypeExpr::Choice { alternatives, extensible, extensions } => {
+                assert!(*extensible);
+                assert_eq!(alternatives.len(), 1);
+                assert_eq!(extensions.len(), 2);
+                assert!(matches!(&extensions[0], ExtItem::Single(f) if f.name == "b"));
+                assert!(matches!(&extensions[1], ExtItem::Group(g) if g.len() == 2));
+            }
+            other => panic!("expected Choice, got {other:?}"),
         }
     }
 }

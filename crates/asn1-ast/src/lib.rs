@@ -35,10 +35,20 @@ pub struct NamedNumber {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DefaultValue {
+    Bool(bool),
+    Int(i128),
+    Ident(String),
+    Str(String),
+    Null,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Field {
     pub name: String,
     pub ty: TypeExpr,
     pub optional: bool,
+    pub default: Option<DefaultValue>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +82,12 @@ pub enum TypeExpr {
     Utf8String {
         size: Option<IntRange>,
     },
+    VisibleString {
+        size: Option<IntRange>,
+    },
+    PrintableString {
+        size: Option<IntRange>,
+    },
     Sequence {
         fields: Vec<Field>,
         extensible: bool,
@@ -80,6 +96,7 @@ pub enum TypeExpr {
     Choice {
         alternatives: Vec<Field>,
         extensible: bool,
+        extensions: Vec<ExtItem>,
     },
     SequenceOf {
         size: Option<IntRange>,
