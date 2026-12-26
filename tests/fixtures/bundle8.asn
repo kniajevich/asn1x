@@ -1,0 +1,22 @@
+Bundle8Demo DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+
+Mode ::= ENUMERATED { low, high }
+
+Msg ::= SEQUENCE {
+    flag BOOLEAN DEFAULT TRUE,
+    count INTEGER (0..255) DEFAULT 42,
+    mode Mode DEFAULT low,
+    label VisibleString (SIZE (1..16)) DEFAULT "ok",
+    code PrintableString (SIZE (1..8)) DEFAULT "ABC",
+    note UTF8String DEFAULT "hi"
+}
+
+Pick ::= CHOICE {
+    a INTEGER (0..255),
+    ...,
+    b BOOLEAN,
+    [[ c IA5String (SIZE (1..8)), d NULL ]],
+    ...
+}
+
+END
