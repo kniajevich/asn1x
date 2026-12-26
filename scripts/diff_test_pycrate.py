@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Differential test: compare asn1x generated Rust UPER/APER codecs against pycrate."""
 
+import importlib.util
 import pathlib
 import subprocess
 import sys
 import tempfile
 
-from pycrate_asn1c.asnproc import compile_text
-from pycrate_asn1rt.glob import GLOBAL
+from pycrate_asn1c.asnproc import GLOBAL, PycrateGenerator, compile_text, generate_modules
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FIXTURE = ROOT / "tests" / "fixtures" / "sample_its.asn"
@@ -61,9 +61,12 @@ def build_message_rust(m: dict) -> str:
 
 def main() -> int:
     asn_src = FIXTURE.read_text(encoding="utf-8")
-    GLOBAL.clear()
-    compile_text(asn_src)
-    msg_obj = GLOBAL.MOD["SampleITS"]["Message"]
+
+    gen_rs = subprocess.check_output(
+        ["cargo", "run", "--quiet", "-p", "asn1-cli", "--", "gen", str(FIXTURE)],
+        cwd=ROOT,
+        text=True,
+    )
 
     sample_a1 = {
         "stationId": 0x1234,
@@ -112,68 +115,74 @@ def main() -> int:
         ("choice_ping_with_neg_ext", {"version": 1, "body": ("ping", 255), "extra": [sample_a4, sample_a1]}),
     ]
 
-    gen_rs = subprocess.check_output(
-        ["cargo", "run", "--quiet", "-p", "asn1-cli", "--", "gen", str(FIXTURE)],
-        cwd=ROOT,
-        text=True,
-    )
-
-    checks = []
-    for name, msg in cases:
-        msg_obj.set_val(msg)
-        uper = msg_obj.to_uper()
-        aper = msg_obj.to_aper()
-        rust_msg = build_message_rust(msg)
-        print(f"[{name}]")
-        print(f"  pycrate UPER ({len(uper)}B): {uper.hex().upper()}")
-        print(f"  pycrate APER ({len(aper)}B): {aper.hex().upper()}")
-        for rule_name, rule_expr, ref in [
-            ("UPER", "EncodingRule::Uper", uper),
-            ("APER", "EncodingRule::Aper", aper),
-        ]:
-            checks.append(
-                f"    check_vector(\"{name}\", \"{rule_name}\", {rule_expr}, &{rust_msg}, {bytes_to_rust_slice(ref)});"
-            )
-
-    main_rs = (
-        "mod generated;\n"
-        "use generated::*;\n"
-        "use asn1_codec_core::{BitReader, BitWriter, EncodingRule};\n\n"
-        "fn hex(data: &[u8]) -> String {\n"
-        "    data.iter().map(|b| format!(\"{b:02X}\")).collect()\n"
-        "}\n\n"
-        "fn check_vector(name: &str, rule_name: &str, rule: EncodingRule, expected: &Message, pycrate_bytes: &[u8]) {\n"
-        "    let mut r = BitReader::new(pycrate_bytes);\n"
-        "    let decoded = Message::decode(&mut r, rule).unwrap_or_else(|e| {\n"
-        "        panic!(\"{name}/{rule_name}: decode failed: {e}\")\n"
-        "    });\n"
-        "    assert_eq!(&decoded, expected, \"{name}/{rule_name}: decoded value mismatch\");\n"
-        "    let mut out_buf = [0u8; 4096];\n"
-        "    let mut w = BitWriter::new(&mut out_buf);\n"
-        "    expected.encode(&mut w, rule).unwrap_or_else(|e| {\n"
-        "        panic!(\"{name}/{rule_name}: encode failed: {e}\")\n"
-        "    });\n"
-        "    let encoded = w.finish().unwrap();\n"
-        "    assert_eq!(encoded, pycrate_bytes, \"{name}/{rule_name}: byte mismatch\\n  asn1x  : {}\\n  pycrate: {}\", hex(encoded), hex(pycrate_bytes));\n"
-        "    println!(\"OK  {name}/{rule_name} ({} bytes bit-exact)\", encoded.len());\n"
-        "}\n\n"
-        "fn main() {\n"
-        + "\n".join(checks)
-        + "\n    println!(\"ALL 10 DIFFERENTIAL VECTORS MATCHED PYCRATE BIT-FOR-BIT!\");\n"
-        "}\n"
-    )
-
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = pathlib.Path(tmp)
-        (tmp_path / "src").mkdir()
-        (tmp_path / "Cargo.toml").write_text(
+        py_mod_path = tmp_path / "sample_its_pycrate.py"
+
+        GLOBAL.clear()
+        compile_text(text=asn_src)
+        generate_modules(PycrateGenerator, str(py_mod_path))
+
+        spec = importlib.util.spec_from_file_location("sample_its_pycrate", py_mod_path)
+        py_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(py_mod)
+        msg_obj = py_mod.SampleITS.Message
+
+        checks = []
+        for name, msg in cases:
+            msg_obj.set_val(msg)
+            uper = msg_obj.to_uper()
+            aper = msg_obj.to_aper()
+            rust_msg = build_message_rust(msg)
+            print(f"[{name}]")
+            print(f"  pycrate UPER ({len(uper)}B): {uper.hex().upper()}")
+            print(f"  pycrate APER ({len(aper)}B): {aper.hex().upper()}")
+            for rule_name, rule_expr, ref in [
+                ("UPER", "EncodingRule::Uper", uper),
+                ("APER", "EncodingRule::Aper", aper),
+            ]:
+                checks.append(
+                    f"    check_vector(\"{name}\", \"{rule_name}\", {rule_expr}, &{rust_msg}, {bytes_to_rust_slice(ref)});"
+                )
+
+        main_rs = (
+            "mod generated;\n"
+            "use generated::*;\n"
+            "use asn1_codec_core::{BitReader, BitWriter, EncodingRule};\n\n"
+            "fn hex(data: &[u8]) -> String {\n"
+            "    data.iter().map(|b| format!(\"{b:02X}\")).collect()\n"
+            "}\n\n"
+            "fn check_vector(name: &str, rule_name: &str, rule: EncodingRule, expected: &Message, pycrate_bytes: &[u8]) {\n"
+            "    let mut r = BitReader::new(pycrate_bytes);\n"
+            "    let decoded = Message::decode(&mut r, rule).unwrap_or_else(|e| {\n"
+            "        panic!(\"{name}/{rule_name}: decode failed: {e}\")\n"
+            "    });\n"
+            "    assert_eq!(&decoded, expected, \"{name}/{rule_name}: decoded value mismatch\");\n"
+            "    let mut out_buf = [0u8; 4096];\n"
+            "    let mut w = BitWriter::new(&mut out_buf);\n"
+            "    expected.encode(&mut w, rule).unwrap_or_else(|e| {\n"
+            "        panic!(\"{name}/{rule_name}: encode failed: {e}\")\n"
+            "    });\n"
+            "    let encoded = w.finish().unwrap();\n"
+            "    assert_eq!(encoded, pycrate_bytes, \"{name}/{rule_name}: byte mismatch\\n  asn1x  : {}\\n  pycrate: {}\", hex(encoded), hex(pycrate_bytes));\n"
+            "    println!(\"OK  {name}/{rule_name} ({} bytes bit-exact)\", encoded.len());\n"
+            "}\n\n"
+            "fn main() {\n"
+            + "\n".join(checks)
+            + "\n    println!(\"ALL 10 DIFFERENTIAL VECTORS MATCHED PYCRATE BIT-FOR-BIT!\");\n"
+            "}\n"
+        )
+
+        harness = tmp_path / "harness"
+        (harness / "src").mkdir(parents=True)
+        (harness / "Cargo.toml").write_text(
             f'[package]\nname = "diff-harness"\nversion = "0.1.0"\nedition = "2021"\n\n'
             f'[dependencies]\nasn1-codec-core = {{ path = "{ROOT / "crates" / "asn1-codec-core"}" }}\n',
             encoding="utf-8",
         )
-        (tmp_path / "src" / "generated.rs").write_text(gen_rs, encoding="utf-8")
-        (tmp_path / "src" / "main.rs").write_text(main_rs, encoding="utf-8")
-        subprocess.check_call(["cargo", "run", "--quiet"], cwd=tmp_path)
+        (harness / "src" / "generated.rs").write_text(gen_rs, encoding="utf-8")
+        (harness / "src" / "main.rs").write_text(main_rs, encoding="utf-8")
+        subprocess.check_call(["cargo", "run", "--quiet"], cwd=harness)
 
     return 0
 

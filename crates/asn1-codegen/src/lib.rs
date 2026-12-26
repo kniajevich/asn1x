@@ -196,7 +196,7 @@ pub fn generate_rust_types(module: &Module) -> String {
                 let _ = writeln!(out, "impl {ty_name} {{");
                 let _ = writeln!(
                     out,
-                    "    pub fn encode(&self, w: &mut BitWriter<'_>, rule: EncodingRule) -> Result<(), CodecError> {"
+                    "    pub fn encode(&self, w: &mut BitWriter<'_>, rule: EncodingRule) -> Result<(), CodecError> {{"
                 );
                 if *extensible {
                     let _ = writeln!(out, "        w.write_bit(false)?;");
@@ -220,7 +220,7 @@ pub fn generate_rust_types(module: &Module) -> String {
 
                 let _ = writeln!(
                     out,
-                    "    pub fn decode(r: &mut BitReader<'_>, rule: EncodingRule) -> Result<Self, CodecError> {"
+                    "    pub fn decode(r: &mut BitReader<'_>, rule: EncodingRule) -> Result<Self, CodecError> {{"
                 );
                 if *extensible {
                     let _ = writeln!(out, "        let _ext_bit = r.read_bit()?;");
@@ -280,7 +280,7 @@ pub fn generate_rust_types(module: &Module) -> String {
                 let _ = writeln!(out, "impl {ty_name} {{");
                 let _ = writeln!(
                     out,
-                    "    pub fn encode(&self, w: &mut BitWriter<'_>, rule: EncodingRule) -> Result<(), CodecError> {"
+                    "    pub fn encode(&self, w: &mut BitWriter<'_>, rule: EncodingRule) -> Result<(), CodecError> {{"
                 );
                 let _ = writeln!(out, "        match self {{");
                 for (idx, alt) in alternatives.iter().enumerate() {
@@ -321,7 +321,7 @@ pub fn generate_rust_types(module: &Module) -> String {
 
                 let _ = writeln!(
                     out,
-                    "    pub fn decode(r: &mut BitReader<'_>, rule: EncodingRule) -> Result<Self, CodecError> {"
+                    "    pub fn decode(r: &mut BitReader<'_>, rule: EncodingRule) -> Result<Self, CodecError> {{"
                 );
                 if *extensible {
                     let _ = writeln!(out, "        if r.read_bit()? {{");
@@ -335,7 +335,7 @@ pub fn generate_rust_types(module: &Module) -> String {
                 }
                 let _ = writeln!(
                     out,
-                    "        match r.read_constrained_int(rule, 0, {last_idx})? {"
+                    "        match r.read_constrained_int(rule, 0, {last_idx})? {{"
                 );
                 for (idx, alt) in alternatives.iter().enumerate() {
                     let vname = to_pascal_case(&alt.name);
@@ -369,7 +369,7 @@ pub fn generate_rust_types(module: &Module) -> String {
                 let _ = writeln!(out, "impl {ty_name} {{");
                 let _ = writeln!(
                     out,
-                    "    pub fn encode(&self, w: &mut BitWriter<'_>, rule: EncodingRule) -> Result<(), CodecError> {"
+                    "    pub fn encode(&self, w: &mut BitWriter<'_>, rule: EncodingRule) -> Result<(), CodecError> {{"
                 );
                 let _ = writeln!(out, "        match self {{");
                 for (idx, (name, _)) in sorted.iter().enumerate() {
@@ -397,7 +397,7 @@ pub fn generate_rust_types(module: &Module) -> String {
 
                 let _ = writeln!(
                     out,
-                    "    pub fn decode(r: &mut BitReader<'_>, rule: EncodingRule) -> Result<Self, CodecError> {"
+                    "    pub fn decode(r: &mut BitReader<'_>, rule: EncodingRule) -> Result<Self, CodecError> {{"
                 );
                 if *extensible {
                     let _ = writeln!(out, "        if r.read_bit()? {{");
@@ -409,7 +409,7 @@ pub fn generate_rust_types(module: &Module) -> String {
                 }
                 let _ = writeln!(
                     out,
-                    "        match r.read_constrained_int(rule, 0, {last_idx})? {"
+                    "        match r.read_constrained_int(rule, 0, {last_idx})? {{"
                 );
                 for (idx, (name, _)) in sorted.iter().enumerate() {
                     let vname = to_pascal_case(name);
@@ -427,7 +427,7 @@ pub fn generate_rust_types(module: &Module) -> String {
                 let _ = writeln!(out, "impl {ty_name} {{");
                 let _ = writeln!(
                     out,
-                    "    pub fn encode(&self, w: &mut BitWriter<'_>, rule: EncodingRule) -> Result<(), CodecError> {"
+                    "    pub fn encode(&self, w: &mut BitWriter<'_>, rule: EncodingRule) -> Result<(), CodecError> {{"
                 );
                 emit_encode(&mut out, "        ", other, "&self.0");
                 let _ = writeln!(out, "        Ok(())");
