@@ -117,8 +117,12 @@ def main() -> int:
 
         per_rs_checks, oer_rs_checks, c_funcs, c_calls = [], [], [], []
         for i, (name, m) in enumerate(msg_cases):
-            msg_obj.set_val(m)
-            u, a, o = msg_obj.to_uper(), msg_obj.to_aper(), msg_obj.to_coer()
+            msg_obj.set_val(dict(m))
+            u = msg_obj.to_uper()
+            msg_obj.set_val(dict(m))
+            a = msg_obj.to_aper()
+            msg_obj.set_val(dict(m))
+            o = msg_obj.to_coer()
             print(f"[Msg/{name}] UPER={u.hex().upper()} APER={a.hex().upper()} COER={o.hex().upper()}")
             per_rs_checks.append(f"    chk_msg(\"{name}\", \"UPER\", EncodingRule::Uper, &{rs_msg(m)}, {rs_slice(u)});")
             per_rs_checks.append(f"    chk_msg(\"{name}\", \"APER\", EncodingRule::Aper, &{rs_msg(m)}, {rs_slice(a)});")
