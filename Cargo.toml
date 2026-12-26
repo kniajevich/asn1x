@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/asn1-codec-core",
+    "crates/asn1-oer",
     "crates/asn1-ast",
     "crates/asn1-parser",
     "crates/asn1-codegen",
