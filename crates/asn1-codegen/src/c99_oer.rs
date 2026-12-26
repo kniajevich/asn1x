@@ -75,6 +75,10 @@ fn c_byte_list(s: &str) -> String {
     s.as_bytes().iter().map(|b| format!("0x{b:02X}U")).collect::<Vec<_>>().join(", ")
 }
 
+fn c_alpha_bytes(alpha: &[u8]) -> String {
+    alpha.iter().map(|b| format!("0x{b:02X}U")).collect::<Vec<_>>().join(", ")
+}
+
 fn emit_c_oer_default_check(out: &mut String, indent: &str, fname: &str, ty: &TypeExpr, def: &DefaultValue, ptr: &str, assignments: &[Assignment]) {
     match def {
         DefaultValue::Bool(b) => {
@@ -171,6 +175,16 @@ fn emit_c_oer_printable_check(out: &mut String, indent: &str, ptr: &str, err_cod
     let _ = writeln!(out, "{indent}for (size_t ci = 0U; ci < ({ptr})->len; ci++) {{ uint8_t ch = ({ptr})->data[ci]; bool ok = (ch >= 0x41U && ch <= 0x5AU) || (ch >= 0x61U && ch <= 0x7AU) || (ch >= 0x30U && ch <= 0x39U) || ch == 0x20U || ch == 0x27U || ch == 0x28U || ch == 0x29U || ch == 0x2BU || ch == 0x2CU || ch == 0x2DU || ch == 0x2EU || ch == 0x2FU || ch == 0x3AU || ch == 0x3DU || ch == 0x3FU; if (!ok) return {err_code}; }}");
 }
 
+fn emit_c_oer_numeric_check(out: &mut String, indent: &str, ptr: &str, err_code: &str) {
+    let _ = writeln!(out, "{indent}for (size_t ci = 0U; ci < ({ptr})->len; ci++) {{ uint8_t ch = ({ptr})->data[ci]; if (ch != 0x20U && (ch < 0x30U || ch > 0x39U)) return {err_code}; }}");
+}
+
+fn emit_c_oer_from_check(out: &mut String, indent: &str, ptr: &str, from: &Option<Vec<u8>>, err_code: &str) {
+    if let Some(alpha) = from {
+        let _ = writeln!(out, "{indent}{{ static const uint8_t pa[{}] = {{ {} }}; for (size_t ci = 0U; ci < ({ptr})->len; ci++) {{ uint8_t ch = ({ptr})->data[ci]; bool found = false; for (size_t ai = 0U; ai < {}U; ai++) {{ if (pa[ai] == ch) {{ found = true; break; }} }} if (!found) return {err_code}; }} }}", alpha.len(), c_alpha_bytes(alpha), alpha.len());
+    }
+}
+
 fn c_field_type(ty: &TypeExpr) -> String {
     match ty {
         TypeExpr::Boolean => "bool".to_owned(),
@@ -178,13 +192,16 @@ fn c_field_type(ty: &TypeExpr) -> String {
         TypeExpr::Integer { .. } | TypeExpr::Enumerated { .. } => "int64_t".to_owned(),
         TypeExpr::OctetString { size } => format!("struct {{ uint8_t data[{}]; size_t len; }}", size.as_ref().map(|r| r.max).unwrap_or(256)),
         TypeExpr::BitString { size, .. } => format!("struct {{ uint8_t data[{}]; size_t bit_len; }}", size.as_ref().map(|r| ((r.max + 7) / 8).max(1)).unwrap_or(32)),
-        TypeExpr::Ia5String { size } | TypeExpr::VisibleString { size } | TypeExpr::PrintableString { size } => {
+        TypeExpr::Ia5String { size, .. }
+        | TypeExpr::VisibleString { size, .. }
+        | TypeExpr::PrintableString { size, .. }
+        | TypeExpr::NumericString { size, .. } => {
             format!("struct {{ uint8_t data[{}]; size_t len; }}", size.as_ref().map(|r| r.max).unwrap_or(128))
         }
         TypeExpr::Utf8String { size } => format!("struct {{ uint8_t data[{}]; size_t len; }}", size.as_ref().map(|r| r.max * 4).unwrap_or(256)),
-        TypeExpr::SequenceOf { size, element } => format!("struct {{ {} items[{}]; size_t len; }}", c_field_type(element), size.as_ref().map(|r| r.max).unwrap_or(64)),
+        TypeExpr::SequenceOf { size, element } | TypeExpr::SetOf { size, element } => format!("struct {{ {} items[{}]; size_t len; }}", c_field_type(element), size.as_ref().map(|r| r.max).unwrap_or(64)),
         TypeExpr::Reference(r) => c_type_name(r),
-        TypeExpr::Sequence { .. } | TypeExpr::Choice { .. } => "uint8_t".to_owned(),
+        TypeExpr::Sequence { .. } | TypeExpr::Set { .. } | TypeExpr::Choice { .. } => "uint8_t".to_owned(),
     }
 }
 
@@ -194,17 +211,30 @@ fn emit_c_oer_encode(out: &mut String, indent: &str, ty: &TypeExpr, ptr: &str) {
         TypeExpr::Null => { let _ = writeln!(out, "{indent}(void)({ptr});"); }
         TypeExpr::Integer { range: Some(r), .. } => { let _ = writeln!(out, "{indent}err = asn1x_oer_write_constrained_i64(w, *({ptr}), (int64_t){}, (int64_t){}, {}); if (err != ASN1X_OER_OK) return err;", r.min, r.max, r.extensible); }
         TypeExpr::Integer { range: None, .. } => { let _ = writeln!(out, "{indent}err = asn1x_oer_write_var_signed_i64(w, *({ptr})); if (err != ASN1X_OER_OK) return err;"); }
-        TypeExpr::OctetString { size } | TypeExpr::Ia5String { size } => {
+        TypeExpr::OctetString { size } => {
             let (is_f, fl) = match fixed_size(size) { Some(n) => ("true", n), None => ("false", 0) };
             let _ = writeln!(out, "{indent}err = asn1x_oer_write_octet_string(w, ({ptr})->data, ({ptr})->len, {is_f}, {fl}U); if (err != ASN1X_OER_OK) return err;");
         }
-        TypeExpr::VisibleString { size } => {
+        TypeExpr::Ia5String { size, from } => {
+            emit_c_oer_from_check(out, indent, ptr, from, "ASN1X_OER_ERR_OUT_OF_RANGE");
+            let (is_f, fl) = match fixed_size(size) { Some(n) => ("true", n), None => ("false", 0) };
+            let _ = writeln!(out, "{indent}err = asn1x_oer_write_octet_string(w, ({ptr})->data, ({ptr})->len, {is_f}, {fl}U); if (err != ASN1X_OER_OK) return err;");
+        }
+        TypeExpr::VisibleString { size, from } => {
             emit_c_oer_visible_check(out, indent, ptr, "ASN1X_OER_ERR_OUT_OF_RANGE");
+            emit_c_oer_from_check(out, indent, ptr, from, "ASN1X_OER_ERR_OUT_OF_RANGE");
             let (is_f, fl) = match fixed_size(size) { Some(n) => ("true", n), None => ("false", 0) };
             let _ = writeln!(out, "{indent}err = asn1x_oer_write_octet_string(w, ({ptr})->data, ({ptr})->len, {is_f}, {fl}U); if (err != ASN1X_OER_OK) return err;");
         }
-        TypeExpr::PrintableString { size } => {
+        TypeExpr::PrintableString { size, from } => {
             emit_c_oer_printable_check(out, indent, ptr, "ASN1X_OER_ERR_OUT_OF_RANGE");
+            emit_c_oer_from_check(out, indent, ptr, from, "ASN1X_OER_ERR_OUT_OF_RANGE");
+            let (is_f, fl) = match fixed_size(size) { Some(n) => ("true", n), None => ("false", 0) };
+            let _ = writeln!(out, "{indent}err = asn1x_oer_write_octet_string(w, ({ptr})->data, ({ptr})->len, {is_f}, {fl}U); if (err != ASN1X_OER_OK) return err;");
+        }
+        TypeExpr::NumericString { size, from } => {
+            emit_c_oer_numeric_check(out, indent, ptr, "ASN1X_OER_ERR_OUT_OF_RANGE");
+            emit_c_oer_from_check(out, indent, ptr, from, "ASN1X_OER_ERR_OUT_OF_RANGE");
             let (is_f, fl) = match fixed_size(size) { Some(n) => ("true", n), None => ("false", 0) };
             let _ = writeln!(out, "{indent}err = asn1x_oer_write_octet_string(w, ({ptr})->data, ({ptr})->len, {is_f}, {fl}U); if (err != ASN1X_OER_OK) return err;");
         }
@@ -213,7 +243,7 @@ fn emit_c_oer_encode(out: &mut String, indent: &str, ty: &TypeExpr, ptr: &str) {
             let (is_f, fb) = match fixed_size(size) { Some(n) => ("true", n), None => ("false", 0) };
             let _ = writeln!(out, "{indent}err = asn1x_oer_write_bit_string(w, ({ptr})->data, ({ptr})->bit_len, {is_f}, {fb}U); if (err != ASN1X_OER_OK) return err;");
         }
-        TypeExpr::SequenceOf { element, .. } => {
+        TypeExpr::SequenceOf { element, .. } | TypeExpr::SetOf { element, .. } => {
             let _ = writeln!(out, "{indent}err = asn1x_oer_write_seq_of_len(w, ({ptr})->len); if (err != ASN1X_OER_OK) return err;");
             let _ = writeln!(out, "{indent}for (size_t i = 0U; i < ({ptr})->len; i++) {{");
             emit_c_oer_encode(out, &format!("{indent}    "), element, &format!("&({ptr})->items[i]"));
@@ -230,26 +260,39 @@ fn emit_c_oer_decode(out: &mut String, indent: &str, ty: &TypeExpr, ptr: &str) {
         TypeExpr::Null => { let _ = writeln!(out, "{indent}(void)({ptr});"); }
         TypeExpr::Integer { range: Some(r), .. } => { let _ = writeln!(out, "{indent}err = asn1x_oer_read_constrained_i64(r, (int64_t){}, (int64_t){}, {}, {ptr}); if (err != ASN1X_OER_OK) return err;", r.min, r.max, r.extensible); }
         TypeExpr::Integer { range: None, .. } => { let _ = writeln!(out, "{indent}err = asn1x_oer_read_var_signed_i64(r, {ptr}); if (err != ASN1X_OER_OK) return err;"); }
-        TypeExpr::OctetString { size } | TypeExpr::Ia5String { size } => {
+        TypeExpr::OctetString { size } => {
             let (is_f, fl) = match fixed_size(size) { Some(n) => ("true", n), None => ("false", 0) };
             let _ = writeln!(out, "{indent}err = asn1x_oer_read_octet_string(r, ({ptr})->data, sizeof(({ptr})->data), &({ptr})->len, {is_f}, {fl}U); if (err != ASN1X_OER_OK) return err;");
         }
-        TypeExpr::VisibleString { size } => {
+        TypeExpr::Ia5String { size, from } => {
+            let (is_f, fl) = match fixed_size(size) { Some(n) => ("true", n), None => ("false", 0) };
+            let _ = writeln!(out, "{indent}err = asn1x_oer_read_octet_string(r, ({ptr})->data, sizeof(({ptr})->data), &({ptr})->len, {is_f}, {fl}U); if (err != ASN1X_OER_OK) return err;");
+            emit_c_oer_from_check(out, indent, ptr, from, "ASN1X_OER_ERR_NON_CANONICAL");
+        }
+        TypeExpr::VisibleString { size, from } => {
             let (is_f, fl) = match fixed_size(size) { Some(n) => ("true", n), None => ("false", 0) };
             let _ = writeln!(out, "{indent}err = asn1x_oer_read_octet_string(r, ({ptr})->data, sizeof(({ptr})->data), &({ptr})->len, {is_f}, {fl}U); if (err != ASN1X_OER_OK) return err;");
             emit_c_oer_visible_check(out, indent, ptr, "ASN1X_OER_ERR_NON_CANONICAL");
+            emit_c_oer_from_check(out, indent, ptr, from, "ASN1X_OER_ERR_NON_CANONICAL");
         }
-        TypeExpr::PrintableString { size } => {
+        TypeExpr::PrintableString { size, from } => {
             let (is_f, fl) = match fixed_size(size) { Some(n) => ("true", n), None => ("false", 0) };
             let _ = writeln!(out, "{indent}err = asn1x_oer_read_octet_string(r, ({ptr})->data, sizeof(({ptr})->data), &({ptr})->len, {is_f}, {fl}U); if (err != ASN1X_OER_OK) return err;");
             emit_c_oer_printable_check(out, indent, ptr, "ASN1X_OER_ERR_NON_CANONICAL");
+            emit_c_oer_from_check(out, indent, ptr, from, "ASN1X_OER_ERR_NON_CANONICAL");
+        }
+        TypeExpr::NumericString { size, from } => {
+            let (is_f, fl) = match fixed_size(size) { Some(n) => ("true", n), None => ("false", 0) };
+            let _ = writeln!(out, "{indent}err = asn1x_oer_read_octet_string(r, ({ptr})->data, sizeof(({ptr})->data), &({ptr})->len, {is_f}, {fl}U); if (err != ASN1X_OER_OK) return err;");
+            emit_c_oer_numeric_check(out, indent, ptr, "ASN1X_OER_ERR_NON_CANONICAL");
+            emit_c_oer_from_check(out, indent, ptr, from, "ASN1X_OER_ERR_NON_CANONICAL");
         }
         TypeExpr::Utf8String { .. } => { let _ = writeln!(out, "{indent}err = asn1x_oer_read_octet_string(r, ({ptr})->data, sizeof(({ptr})->data), &({ptr})->len, false, 0U); if (err != ASN1X_OER_OK) return err;"); }
         TypeExpr::BitString { size, .. } => {
             let (is_f, fb) = match fixed_size(size) { Some(n) => ("true", n), None => ("false", 0) };
             let _ = writeln!(out, "{indent}err = asn1x_oer_read_bit_string(r, ({ptr})->data, sizeof(({ptr})->data), &({ptr})->bit_len, {is_f}, {fb}U); if (err != ASN1X_OER_OK) return err;");
         }
-        TypeExpr::SequenceOf { element, .. } => {
+        TypeExpr::SequenceOf { element, .. } | TypeExpr::SetOf { element, .. } => {
             let _ = writeln!(out, "{indent}err = asn1x_oer_read_seq_of_len(r, &({ptr})->len); if (err != ASN1X_OER_OK) return err;");
             let _ = writeln!(out, "{indent}if (({ptr})->len > (sizeof(({ptr})->items) / sizeof(({ptr})->items[0]))) return ASN1X_OER_ERR_BUF_TOO_SMALL;");
             let _ = writeln!(out, "{indent}for (size_t i = 0U; i < ({ptr})->len; i++) {{");
@@ -420,7 +463,9 @@ pub fn generate_c99_oer_header(module: &Module) -> String {
         let prefix = to_pascal_case(&assign.name);
         let ty_name = c_type_name(&assign.name);
         match &assign.ty {
-            TypeExpr::Sequence { fields, extensible, extensions } => emit_c_oer_seq(&mut out, &prefix, fields, *extensible, extensions, &module.assignments),
+            TypeExpr::Sequence { fields, extensible, extensions } | TypeExpr::Set { fields, extensible, extensions } => {
+                emit_c_oer_seq(&mut out, &prefix, fields, *extensible, extensions, &module.assignments);
+            }
             TypeExpr::Choice { alternatives, extensible, extensions } => {
                 let ext_alts = flatten_choice_extensions(extensions);
                 let all_alts: Vec<&Field> = alternatives.iter().chain(ext_alts.iter().copied()).collect();
@@ -490,27 +535,20 @@ pub fn generate_c99_oer_header(module: &Module) -> String {
                 if !*extensible { let checks: Vec<String> = vals.iter().map(|(_, val)| format!("*v == {val}")).collect(); let _ = writeln!(out, "    if (!({})) return ASN1X_OER_ERR_OUT_OF_RANGE;", checks.join(" || ")); }
                 let _ = writeln!(out, "    return ASN1X_OER_OK;\n}}\n");
             }
-            TypeExpr::OctetString { size } | TypeExpr::Ia5String { size } => {
+            TypeExpr::OctetString { size } => {
                 let max = size.as_ref().map(|r| r.max).unwrap_or(256);
                 let (is_f, fl) = match fixed_size(size) { Some(n) => ("true", n), None => ("false", 0) };
                 let _ = writeln!(out, "typedef struct {{ uint8_t data[{max}]; size_t len; }} {ty_name};\n\nstatic inline asn1x_oer_err_t {prefix}_oer_encode(const {ty_name} *v, asn1x_oer_writer_t *w) {{ return asn1x_oer_write_octet_string(w, v->data, v->len, {is_f}, {fl}U); }}\n\nstatic inline asn1x_oer_err_t {prefix}_oer_decode({ty_name} *v, asn1x_oer_reader_t *r) {{ return asn1x_oer_read_octet_string(r, v->data, sizeof(v->data), &v->len, {is_f}, {fl}U); }}\n");
             }
-            TypeExpr::VisibleString { size } => {
+            TypeExpr::Ia5String { size, .. }
+            | TypeExpr::VisibleString { size, .. }
+            | TypeExpr::PrintableString { size, .. }
+            | TypeExpr::NumericString { size, .. } => {
                 let max = size.as_ref().map(|r| r.max).unwrap_or(128);
-                let (is_f, fl) = match fixed_size(size) { Some(n) => ("true", n), None => ("false", 0) };
-                let _ = writeln!(out, "typedef struct {{ uint8_t data[{max}]; size_t len; }} {ty_name};\n\nstatic inline asn1x_oer_err_t {prefix}_oer_encode(const {ty_name} *v, asn1x_oer_writer_t *w) {{");
-                emit_c_oer_visible_check(&mut out, "    ", "v", "ASN1X_OER_ERR_OUT_OF_RANGE");
-                let _ = writeln!(out, "    return asn1x_oer_write_octet_string(w, v->data, v->len, {is_f}, {fl}U);\n}}\n\nstatic inline asn1x_oer_err_t {prefix}_oer_decode({ty_name} *v, asn1x_oer_reader_t *r) {{\n    asn1x_oer_err_t err = asn1x_oer_read_octet_string(r, v->data, sizeof(v->data), &v->len, {is_f}, {fl}U); if (err != ASN1X_OER_OK) return err;");
-                emit_c_oer_visible_check(&mut out, "    ", "v", "ASN1X_OER_ERR_NON_CANONICAL");
-                let _ = writeln!(out, "    return ASN1X_OER_OK;\n}}\n");
-            }
-            TypeExpr::PrintableString { size } => {
-                let max = size.as_ref().map(|r| r.max).unwrap_or(128);
-                let (is_f, fl) = match fixed_size(size) { Some(n) => ("true", n), None => ("false", 0) };
-                let _ = writeln!(out, "typedef struct {{ uint8_t data[{max}]; size_t len; }} {ty_name};\n\nstatic inline asn1x_oer_err_t {prefix}_oer_encode(const {ty_name} *v, asn1x_oer_writer_t *w) {{");
-                emit_c_oer_printable_check(&mut out, "    ", "v", "ASN1X_OER_ERR_OUT_OF_RANGE");
-                let _ = writeln!(out, "    return asn1x_oer_write_octet_string(w, v->data, v->len, {is_f}, {fl}U);\n}}\n\nstatic inline asn1x_oer_err_t {prefix}_oer_decode({ty_name} *v, asn1x_oer_reader_t *r) {{\n    asn1x_oer_err_t err = asn1x_oer_read_octet_string(r, v->data, sizeof(v->data), &v->len, {is_f}, {fl}U); if (err != ASN1X_OER_OK) return err;");
-                emit_c_oer_printable_check(&mut out, "    ", "v", "ASN1X_OER_ERR_NON_CANONICAL");
+                let _ = writeln!(out, "typedef struct {{ uint8_t data[{max}]; size_t len; }} {ty_name};\n\nstatic inline asn1x_oer_err_t {prefix}_oer_encode(const {ty_name} *v, asn1x_oer_writer_t *w) {{\n    asn1x_oer_err_t err = ASN1X_OER_OK; (void)err;");
+                emit_c_oer_encode(&mut out, "    ", &assign.ty, "v");
+                let _ = writeln!(out, "    return ASN1X_OER_OK;\n}}\n\nstatic inline asn1x_oer_err_t {prefix}_oer_decode({ty_name} *v, asn1x_oer_reader_t *r) {{\n    asn1x_oer_err_t err = ASN1X_OER_OK; (void)err;");
+                emit_c_oer_decode(&mut out, "    ", &assign.ty, "v");
                 let _ = writeln!(out, "    return ASN1X_OER_OK;\n}}\n");
             }
             TypeExpr::Utf8String { size } => {
@@ -522,7 +560,7 @@ pub fn generate_c99_oer_header(module: &Module) -> String {
                 let (is_f, fb) = match fixed_size(size) { Some(n) => ("true", n), None => ("false", 0) };
                 let _ = writeln!(out, "typedef struct {{ uint8_t data[{max_b}]; size_t bit_len; }} {ty_name};\n\nstatic inline asn1x_oer_err_t {prefix}_oer_encode(const {ty_name} *v, asn1x_oer_writer_t *w) {{ return asn1x_oer_write_bit_string(w, v->data, v->bit_len, {is_f}, {fb}U); }}\n\nstatic inline asn1x_oer_err_t {prefix}_oer_decode({ty_name} *v, asn1x_oer_reader_t *r) {{ return asn1x_oer_read_bit_string(r, v->data, sizeof(v->data), &v->bit_len, {is_f}, {fb}U); }}\n");
             }
-            TypeExpr::SequenceOf { size, element } => {
+            TypeExpr::SequenceOf { size, element } | TypeExpr::SetOf { size, element } => {
                 let max = size.as_ref().map(|r| r.max).unwrap_or(64);
                 let _ = writeln!(out, "typedef struct {{ {} items[{max}]; size_t len; }} {ty_name};\n\nstatic inline asn1x_oer_err_t {prefix}_oer_encode(const {ty_name} *v, asn1x_oer_writer_t *w) {{\n    asn1x_oer_err_t err = asn1x_oer_write_seq_of_len(w, v->len); if (err != ASN1X_OER_OK) return err;\n    for (size_t i = 0U; i < v->len; i++) {{", c_field_type(element));
                 emit_c_oer_encode(&mut out, "        ", element, "&v->items[i]");
