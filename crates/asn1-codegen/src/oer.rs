@@ -1,0 +1,264 @@
+//! Rust COER (ITU-T X.696) encoder/decoder code generator using `asn1-oer`.
+
+use asn1_ast::{IntRange, Module, NamedNumber, TypeExpr};
+use std::fmt::Write;
+
+fn to_pascal_case(name: &str) -> String {
+    let mut out = String::new();
+    for part in name.split(['-', '_']) {
+        let mut chars = part.chars();
+        if let Some(first) = chars.next() {
+            out.extend(first.to_uppercase());
+            out.push_str(chars.as_str());
+        }
+    }
+    out
+}
+
+fn to_snake_case(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 4);
+    for (i, ch) in name.chars().enumerate() {
+        if ch == '-' { out.push('_'); }
+        else if ch.is_ascii_uppercase() { if i > 0 { out.push('_'); } out.push(ch.to_ascii_lowercase()); }
+        else { out.push(ch); }
+    }
+    match out.as_str() {
+        "type" | "match" | "ref" | "in" | "move" | "mod" | "fn" | "let" | "loop" | "use"
+        | "struct" | "enum" | "impl" | "trait" | "where" | "as" | "const" | "static" | "mut" => {
+            format!("r#{out}")
+        }
+        _ => out,
+    }
+}
+
+fn rust_type(ty: &TypeExpr) -> String {
+    match ty {
+        TypeExpr::Boolean => "bool".to_owned(),
+        TypeExpr::Null => "()".to_owned(),
+        TypeExpr::Integer { .. } => "i128".to_owned(),
+        TypeExpr::Enumerated { .. } => "i128".to_owned(),
+        TypeExpr::OctetString { .. } => "Vec<u8>".to_owned(),
+        TypeExpr::BitString { .. } => "(Vec<u8>, usize)".to_owned(),
+        TypeExpr::Ia5String { .. } | TypeExpr::Utf8String { .. } => "String".to_owned(),
+        TypeExpr::SequenceOf { element, .. } => format!("Vec<{}>", rust_type(element)),
+        TypeExpr::Reference(r) => to_pascal_case(r),
+        TypeExpr::Sequence { .. } | TypeExpr::Choice { .. } => "()".to_owned(),
+    }
+}
+
+fn fixed_size(size: &Option<IntRange>) -> Option<usize> {
+    match size {
+        Some(r) if !r.extensible && r.min == r.max && r.min >= 0 => Some(r.min as usize),
+        _ => None,
+    }
+}
+
+fn resolve_enum_values(items: &[NamedNumber]) -> Vec<(String, i128)> {
+    let mut next_val: i128 = 0;
+    items.iter().map(|item| {
+        let v = item.value.unwrap_or(next_val);
+        next_val = v + 1;
+        (item.name.clone(), v)
+    }).collect()
+}
+
+fn emit_oer_encode(out: &mut String, indent: &str, ty: &TypeExpr, val_ref: &str) {
+    match ty {
+        TypeExpr::Boolean => { let _ = writeln!(out, "{indent}w.write_bool(*{val_ref})?;"); }
+        TypeExpr::Null => { let _ = writeln!(out, "{indent}let _ = {val_ref};"); }
+        TypeExpr::Integer { range: Some(r), .. } => {
+            let _ = writeln!(out, "{indent}w.write_constrained_int(*{val_ref}, {}, {}, {})?;", r.min, r.max, r.extensible);
+        }
+        TypeExpr::Integer { range: None, .. } => { let _ = writeln!(out, "{indent}w.write_var_signed_int(*{val_ref})?;"); }
+        TypeExpr::OctetString { size } => {
+            let _ = writeln!(out, "{indent}w.write_octet_string(({val_ref}).as_slice(), {:?})?;", fixed_size(size));
+        }
+        TypeExpr::BitString { size, .. } => {
+            let _ = writeln!(out, "{indent}w.write_bit_string(({val_ref}).0.as_slice(), ({val_ref}).1, {:?})?;", fixed_size(size));
+        }
+        TypeExpr::Ia5String { size } => {
+            let _ = writeln!(out, "{indent}w.write_octet_string(({val_ref}).as_bytes(), {:?})?;", fixed_size(size));
+        }
+        TypeExpr::Utf8String { .. } => {
+            let _ = writeln!(out, "{indent}w.write_octet_string(({val_ref}).as_bytes(), None)?;");
+        }
+        TypeExpr::SequenceOf { element, .. } => {
+            let _ = writeln!(out, "{indent}w.write_sequence_of_len(({val_ref}).len())?;");
+            let _ = writeln!(out, "{indent}for item in ({val_ref}).iter() {{");
+            emit_oer_encode(out, &format!("{indent}    "), element, "item");
+            let _ = writeln!(out, "{indent}}}");
+        }
+        TypeExpr::Reference(_) => { let _ = writeln!(out, "{indent}({val_ref}).encode_oer(w)?;"); }
+        _ => { let _ = writeln!(out, "{indent}return Err(OerError::UnsupportedLength);"); }
+    }
+}
+
+fn emit_oer_decode_expr(ty: &TypeExpr) -> String {
+    match ty {
+        TypeExpr::Boolean => "r.read_bool()?".to_owned(),
+        TypeExpr::Null => "()".to_owned(),
+        TypeExpr::Integer { range: Some(r), .. } => {
+            format!("r.read_constrained_int({}, {}, {})?", r.min, r.max, r.extensible)
+        }
+        TypeExpr::Integer { range: None, .. } => "r.read_var_signed_int()?".to_owned(),
+        TypeExpr::OctetString { size } => match fixed_size(size) {
+            Some(n) => format!("{{ let mut _b = vec![0u8; {n}]; r.read_bytes(&mut _b)?; _b }}"),
+            None => "{ let _l = r.read_length()?; let mut _b = vec![0u8; _l]; r.read_bytes(&mut _b)?; _b }".to_owned(),
+        },
+        TypeExpr::BitString { size, .. } => match fixed_size(size) {
+            Some(n) => {
+                let nb = (n + 7) / 8;
+                format!("{{ let mut _b = vec![0u8; {nb}]; r.read_bytes(&mut _b)?; (_b, {n}) }}")
+            }
+            None => "{ let _l = r.read_length()?; if _l == 0 { return Err(OerError::NonCanonicalEncoding); } let _u = r.read_u8()? as usize; if _u > 7 { return Err(OerError::NonCanonicalEncoding); } let _nb = _l - 1; let mut _b = vec![0u8; _nb]; r.read_bytes(&mut _b)?; let _bl = (_nb * 8).checked_sub(_u).ok_or(OerError::NonCanonicalEncoding)?; (_b, _bl) }".to_owned(),
+        },
+        TypeExpr::Ia5String { size } => match fixed_size(size) {
+            Some(n) => format!("{{ let mut _b = vec![0u8; {n}]; r.read_bytes(&mut _b)?; String::from_utf8(_b).map_err(|_| OerError::NonCanonicalEncoding)? }}"),
+            None => "{ let _l = r.read_length()?; let mut _b = vec![0u8; _l]; r.read_bytes(&mut _b)?; String::from_utf8(_b).map_err(|_| OerError::NonCanonicalEncoding)? }".to_owned(),
+        },
+        TypeExpr::Utf8String { .. } => {
+            "{ let _l = r.read_length()?; let mut _b = vec![0u8; _l]; r.read_bytes(&mut _b)?; String::from_utf8(_b).map_err(|_| OerError::NonCanonicalEncoding)? }".to_owned()
+        }
+        TypeExpr::SequenceOf { element, .. } => {
+            let elem_dec = emit_oer_decode_expr(element);
+            format!("{{ let _n = r.read_sequence_of_len()?; let mut _items = Vec::with_capacity(_n); for _ in 0.._n {{ _items.push({elem_dec}); }} _items }}")
+        }
+        TypeExpr::Reference(name) => format!("{}::decode_oer(r)?", to_pascal_case(name)),
+        _ => "return Err(OerError::UnsupportedLength)".to_owned(),
+    }
+}
+
+pub fn generate_rust_oer(module: &Module) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "// Generated by asn1x (COER / ITU-T X.696) from module `{}`", module.name);
+    let _ = writeln!(out, "#![allow(dead_code, unused_variables, unused_parens, clippy::all)]");
+    let _ = writeln!(out, "use asn1_oer::{{OerError, OerReader, OerWriter}};\n");
+
+    for assign in &module.assignments {
+        let ty_name = to_pascal_case(&assign.name);
+        match &assign.ty {
+            TypeExpr::Sequence { fields, extensible } => {
+                let opt_fields: Vec<_> = fields.iter().filter(|f| f.optional).collect();
+                let total_bits = usize::from(*extensible) + opt_fields.len();
+                let preamble_bytes = (total_bits + 7) / 8;
+                let _ = writeln!(out, "#[derive(Debug, Clone, PartialEq, Eq)]");
+                let _ = writeln!(out, "pub struct {ty_name} {{");
+                for f in fields {
+                    let fname = to_snake_case(&f.name);
+                    let fty = rust_type(&f.ty);
+                    if f.optional { let _ = writeln!(out, "    pub {fname}: Option<{fty}>,"); }
+                    else { let _ = writeln!(out, "    pub {fname}: {fty},"); }
+                }
+                let _ = writeln!(out, "}}\nimpl {ty_name} {{");
+                let _ = writeln!(out, "    pub fn encode_oer(&self, w: &mut OerWriter<'_>) -> Result<(), OerError> {{");
+                if total_bits > 0 {
+                    let opt_exprs: Vec<String> = opt_fields.iter().map(|f| format!("self.{}.is_some()", to_snake_case(&f.name))).collect();
+                    let _ = writeln!(out, "        w.write_seq_preamble(false, {extensible}, &[{}])?;", opt_exprs.join(", "));
+                }
+                for f in fields {
+                    let fname = to_snake_case(&f.name);
+                    if f.optional {
+                        let _ = writeln!(out, "        if let Some(v) = &self.{fname} {{");
+                        emit_oer_encode(&mut out, "            ", &f.ty, "v");
+                        let _ = writeln!(out, "        }}");
+                    } else {
+                        emit_oer_encode(&mut out, "        ", &f.ty, &format!("&self.{fname}"));
+                    }
+                }
+                let _ = writeln!(out, "        Ok(())\n    }}");
+                let _ = writeln!(out, "    pub fn decode_oer(r: &mut OerReader<'_>) -> Result<Self, OerError> {{");
+                if preamble_bytes > 0 {
+                    let _ = writeln!(out, "        let mut _pre = [0u8; {preamble_bytes}]; r.read_bytes(&mut _pre)?;");
+                }
+                let mut bit_idx = 0usize;
+                if *extensible {
+                    let _ = writeln!(out, "        let _ext_bit = (_pre[0] & 0x80) != 0;");
+                    bit_idx = 1;
+                }
+                for f in &opt_fields {
+                    let fname = to_snake_case(&f.name);
+                    let byte_i = bit_idx / 8;
+                    let shift = 7 - (bit_idx % 8);
+                    let _ = writeln!(out, "        let _has_{fname} = (_pre[{byte_i}] & (1u8 << {shift})) != 0;");
+                    bit_idx += 1;
+                }
+                for f in fields {
+                    let fname = to_snake_case(&f.name);
+                    let dec = emit_oer_decode_expr(&f.ty);
+                    if f.optional { let _ = writeln!(out, "        let {fname} = if _has_{fname} {{ Some({dec}) }} else {{ None }};"); }
+                    else { let _ = writeln!(out, "        let {fname} = {dec};"); }
+                }
+                if *extensible { let _ = writeln!(out, "        if _ext_bit {{ return Err(OerError::UnsupportedLength); }}"); }
+                let _ = writeln!(out, "        Ok(Self {{");
+                for f in fields { let _ = writeln!(out, "            {},", to_snake_case(&f.name)); }
+                let _ = writeln!(out, "        }})\n    }}\n}}\n");
+            }
+            TypeExpr::Choice { alternatives, extensible } => {
+                let _ = writeln!(out, "#[derive(Debug, Clone, PartialEq, Eq)]");
+                let _ = writeln!(out, "pub enum {ty_name} {{");
+                for alt in alternatives {
+                    let vname = to_pascal_case(&alt.name);
+                    if matches!(alt.ty, TypeExpr::Null) { let _ = writeln!(out, "    {vname},"); }
+                    else { let _ = writeln!(out, "    {vname}({}),", rust_type(&alt.ty)); }
+                }
+                if *extensible { let _ = writeln!(out, "    UnknownExtension(u32),"); }
+                let _ = writeln!(out, "}}\nimpl {ty_name} {{");
+                let _ = writeln!(out, "    pub fn encode_oer(&self, w: &mut OerWriter<'_>) -> Result<(), OerError> {{");
+                let _ = writeln!(out, "        match self {{");
+                for (idx, alt) in alternatives.iter().enumerate() {
+                    let vname = to_pascal_case(&alt.name);
+                    if matches!(alt.ty, TypeExpr::Null) {
+                        let _ = writeln!(out, "            Self::{vname} => {{ w.write_choice_ctx_tag({idx})?; Ok(()) }}");
+                    } else {
+                        let _ = writeln!(out, "            Self::{vname}(v) => {{ w.write_choice_ctx_tag({idx})?; ");
+                        emit_oer_encode(&mut out, "                ", &alt.ty, "v");
+                        let _ = writeln!(out, "                Ok(()) }}");
+                    }
+                }
+                if *extensible { let _ = writeln!(out, "            Self::UnknownExtension(_) => Err(OerError::InvalidTag),"); }
+                let _ = writeln!(out, "        }}\n    }}");
+                let _ = writeln!(out, "    pub fn decode_oer(r: &mut OerReader<'_>) -> Result<Self, OerError> {{");
+                let _ = writeln!(out, "        match r.read_choice_ctx_tag()? {{");
+                for (idx, alt) in alternatives.iter().enumerate() {
+                    let vname = to_pascal_case(&alt.name);
+                    if matches!(alt.ty, TypeExpr::Null) { let _ = writeln!(out, "            {idx} => Ok(Self::{vname}),"); }
+                    else { let _ = writeln!(out, "            {idx} => Ok(Self::{vname}({})),", emit_oer_decode_expr(&alt.ty)); }
+                }
+                let _ = writeln!(out, "            _ => Err(OerError::InvalidTag),\n        }}\n    }}\n}}\n");
+            }
+            TypeExpr::Enumerated { items, extensible } => {
+                let vals = resolve_enum_values(items);
+                let _ = writeln!(out, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]");
+                let _ = writeln!(out, "pub enum {ty_name} {{");
+                for (name, val) in &vals {
+                    let _ = writeln!(out, "    /// ASN.1 value {val}\n    {},", to_pascal_case(name));
+                }
+                if *extensible { let _ = writeln!(out, "    UnknownExtension(i128),"); }
+                let _ = writeln!(out, "}}\nimpl {ty_name} {{");
+                let _ = writeln!(out, "    pub fn encode_oer(&self, w: &mut OerWriter<'_>) -> Result<(), OerError> {{");
+                let _ = writeln!(out, "        match self {{");
+                for (name, val) in &vals {
+                    let _ = writeln!(out, "            Self::{} => w.write_enumerated({val}),", to_pascal_case(name));
+                }
+                if *extensible { let _ = writeln!(out, "            Self::UnknownExtension(v) => w.write_enumerated(*v),"); }
+                let _ = writeln!(out, "        }}\n    }}");
+                let _ = writeln!(out, "    pub fn decode_oer(r: &mut OerReader<'_>) -> Result<Self, OerError> {{");
+                let _ = writeln!(out, "        match r.read_enumerated()? {{");
+                for (name, val) in &vals {
+                    let _ = writeln!(out, "            {val} => Ok(Self::{}),", to_pascal_case(name));
+                }
+                if *extensible { let _ = writeln!(out, "            v => Ok(Self::UnknownExtension(v)),"); }
+                else { let _ = writeln!(out, "            _ => Err(OerError::ValueOutOfRange),"); }
+                let _ = writeln!(out, "        }}\n    }}\n}}\n");
+            }
+            other => {
+                let _ = writeln!(out, "#[derive(Debug, Clone, PartialEq, Eq)]\npub struct {ty_name}(pub {});\nimpl {ty_name} {{", rust_type(other));
+                let _ = writeln!(out, "    pub fn encode_oer(&self, w: &mut OerWriter<'_>) -> Result<(), OerError> {{");
+                emit_oer_encode(&mut out, "        ", other, "&self.0");
+                let _ = writeln!(out, "        Ok(())\n    }}");
+                let _ = writeln!(out, "    pub fn decode_oer(r: &mut OerReader<'_>) -> Result<Self, OerError> {{ Ok(Self({})) }}\n}}\n", emit_oer_decode_expr(other));
+            }
+        }
+    }
+    out
+}
