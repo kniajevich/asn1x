@@ -1,5 +1,5 @@
 use asn1_codec_core::{BitReader, BitWriter, EncodingRule};
-use asn1_codegen::{generate_c99_header, generate_rust_oer, generate_rust_types};
+use asn1_codegen::{generate_c99_header, generate_c99_oer_header, generate_rust_oer, generate_rust_types};
 use asn1_parser::parse_module;
 use std::{env, fs, process};
 
@@ -54,8 +54,9 @@ fn main() {
         Some("gen") => print!("{}", generate_rust_types(&read_and_parse(need_path()))),
         Some("gen-c") => print!("{}", generate_c99_header(&read_and_parse(need_path()))),
         Some("gen-oer") => print!("{}", generate_rust_oer(&read_and_parse(need_path()))),
+        Some("gen-c-oer") => print!("{}", generate_c99_oer_header(&read_and_parse(need_path()))),
         _ => {
-            eprintln!("asn1x commands:\n  asn1x selftest\n  asn1x parse <file.asn>\n  asn1x gen <file.asn>\n  asn1x gen-c <file.asn>\n  asn1x gen-oer <file.asn>");
+            eprintln!("asn1x commands:\n  asn1x selftest\n  asn1x parse <file.asn>\n  asn1x gen <file.asn>\n  asn1x gen-c <file.asn>\n  asn1x gen-oer <file.asn>\n  asn1x gen-c-oer <file.asn>");
             process::exit(2);
         }
     }

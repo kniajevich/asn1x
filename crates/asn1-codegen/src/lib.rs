@@ -1,8 +1,10 @@
-//! Rust (UPER/APER/COER) and zero-allocation ISO C99 (UPER/APER) code generators.
+//! Rust and zero-allocation ISO C99 code generators (UPER / APER / COER).
 
 pub mod c99;
+pub mod c99_oer;
 pub mod oer;
 pub use c99::generate_c99_header;
+pub use c99_oer::generate_c99_oer_header;
 pub use oer::generate_rust_oer;
 
 use asn1_ast::{IntRange, Module, NamedNumber, TypeExpr};
