@@ -158,7 +158,8 @@ def random_alert(rng: random.Random) -> dict:
         "stationId": rng.randint(0, 65535), "active": rng.choice([True, False]), "stationType": rng.choice(ENUM_KEYS),
         "shortTag": rng.randbytes(2), "deviceId": rng.randbytes(4),
         "tag8": (rng.getrandbits(8), 8), "mask20": (rng.getrandbits(20), 20),
-        "flags": (rng.getrandbits(fl_len), fl_len), "namedFlags": (rng.getrandbits(nf_len) if nf_len else 0, nf_len),
+        "flags": (rng.getrandbits(fl_len), fl_len),
+        "namedFlags": trim_named_bits(rng.getrandbits(nf_len) if nf_len else 0, nf_len),
         "label": "".join(rng.choices(string.ascii_letters + string.digits + "-_", k=rng.randint(1, 32))),
         "payload": rng.randbytes(rng.randint(1, 64)),
     }
@@ -184,10 +185,12 @@ def main() -> int:
     gen_h = subprocess.check_output(["cargo", "run", "--quiet", "-p", "asn1-cli", "--", "gen-c", str(FIXTURE)], cwd=ROOT, text=True)
 
     rng = random.Random(20261226)
-    s1 = {"stationId": 0x1234, "active": True, "stationType": "passengerCar", "speed": -250, "extCount": 42, "shortTag": bytes([0xDE, 0xAD]), "deviceId": bytes([1, 2, 3, 4]), "tag8": (0b10110011, 8), "mask20": (0xABCDE, 20), "flags": (0b10101, 5), "namedFlags": (0b1010, 4), "label": "V2X-OK", "note": "caf\u00e9\U0001f680", "payload": b"hello-v2x"}
+    # NamedBitList values are pre-trimmed per X.691 §16.2 because pycrate preserves
+    # explicit tuple bit lengths instead of stripping trailing zero bits.
+    s1 = {"stationId": 0x1234, "active": True, "stationType": "passengerCar", "speed": -250, "extCount": 42, "shortTag": bytes([0xDE, 0xAD]), "deviceId": bytes([1, 2, 3, 4]), "tag8": (0b10110011, 8), "mask20": (0xABCDE, 20), "flags": (0b10101, 5), "namedFlags": trim_named_bits(0b1010, 4), "label": "V2X-OK", "note": "caf\u00e9\U0001f680", "payload": b"hello-v2x"}
     s2 = {"stationId": 65535, "active": False, "stationType": "bus", "shortTag": bytes([0, 0xFF]), "deviceId": bytes([0xCA, 0xFE, 0xBA, 0xBE]), "tag8": (0, 8), "mask20": (1, 20), "flags": (1, 1), "namedFlags": (0, 0), "label": "A", "payload": bytes([0xAA])}
     s3 = {"stationId": 1, "active": True, "stationType": "unknown", "speed": 16383, "extCount": 100000, "shortTag": bytes([0x12, 0x34]), "deviceId": bytes([0xFF, 0xEE, 0xDD, 0xCC]), "tag8": (0xFF, 8), "mask20": (0xFFFFF, 20), "flags": (0xFFFFFF, 24), "namedFlags": (0b1001, 4), "label": "X" * 32, "note": "\u043f\u0440\u0438\u0432\u0435\u0442", "payload": bytes(range(64))}
-    s4 = {"stationId": 7, "active": False, "stationType": "pedestrian", "speed": -1000, "extCount": -5, "shortTag": bytes([0x55, 0x66]), "deviceId": bytes([0x77, 0x88, 0x99, 0]), "tag8": (0x55, 8), "mask20": (0x5A5A5, 20), "flags": (0x123, 12), "namedFlags": (0b0100, 4), "label": "HI", "note": "ok", "payload": b"neg"}
+    s4 = {"stationId": 7, "active": False, "stationType": "pedestrian", "speed": -1000, "extCount": -5, "shortTag": bytes([0x55, 0x66]), "deviceId": bytes([0x77, 0x88, 0x99, 0]), "tag8": (0x55, 8), "mask20": (0x5A5A5, 20), "flags": (0x123, 12), "namedFlags": trim_named_bits(0b0100, 4), "label": "HI", "note": "ok", "payload": b"neg"}
 
     cases = [
         ("basic_alert_all_types", {"version": 3, "body": ("alert", s1), "extra": [s2]}),
@@ -209,6 +212,10 @@ def main() -> int:
         py_mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(py_mod)
         msg_obj = py_mod.SampleITS.Message
+
+        nf_obj = py_mod.SampleITS.NamedFlags
+        nf_obj.set_val((0b1010, 4))
+        print(f"NOTE: pycrate NamedFlags((0b1010, 4)) -> {nf_obj.to_uper().hex().upper()} (asn1x trims per X.691 §16.2)")
 
         rust_checks, c_funcs, c_calls = [], [], []
         for idx, (name, msg) in enumerate(cases):
