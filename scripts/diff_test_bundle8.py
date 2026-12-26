@@ -15,6 +15,12 @@ FIXTURE = ROOT / "tests" / "fixtures" / "bundle8.asn"
 C_PER = ROOT / "runtime" / "c" / "asn1x_per.h"
 C_OER = ROOT / "runtime" / "c" / "asn1x_oer.h"
 
+# Strict ITU-T X.696 (02/2021) §§8.6.2, 15, 20.2, 30:
+# NULL encodes to 0 octets; COER open type has no 1-octet padding rule (unlike X.691 PER).
+X696_COER_PICK = {
+    "ext_d": bytes.fromhex("8300"),
+}
+
 
 def c_arr(d: bytes) -> str:
     return "{" + ", ".join(f"0x{b:02X}U" for b in d) + "}"
@@ -139,18 +145,27 @@ def main() -> int:
 
         for i, (name, p) in enumerate(pick_cases):
             pick_obj.set_val(p)
-            u, a, o = pick_obj.to_uper(), pick_obj.to_aper(), pick_obj.to_coer()
-            print(f"[Pick/{name}] UPER={u.hex().upper()} APER={a.hex().upper()} COER={o.hex().upper()}")
+            u, a, o_pyc = pick_obj.to_uper(), pick_obj.to_aper(), pick_obj.to_coer()
+            o_std = X696_COER_PICK.get(name, o_pyc)
+            if o_std != o_pyc:
+                print(f"[Pick/{name}] UPER={u.hex().upper()} APER={a.hex().upper()} COER_X696={o_std.hex().upper()} COER_PYC={o_pyc.hex().upper()}")
+                try:
+                    pick_obj.from_coer(o_std)
+                    print(f"pycrate from_coer(X.696 {o_std.hex().upper()}) OK:", pick_obj.get_val())
+                except Exception as exc:
+                    print(f"pycrate from_coer(X.696 {o_std.hex().upper()}) ERR:", repr(exc))
+            else:
+                print(f"[Pick/{name}] UPER={u.hex().upper()} APER={a.hex().upper()} COER={o_std.hex().upper()}")
             per_rs_checks.append(f"    chk_pick(\"{name}\", \"UPER\", EncodingRule::Uper, &{rs_pick(p)}, {rs_slice(u)});")
             per_rs_checks.append(f"    chk_pick(\"{name}\", \"APER\", EncodingRule::Aper, &{rs_pick(p)}, {rs_slice(a)});")
-            oer_rs_checks.append(f"    chk_pick(\"{name}\", &{rs_pick(p)}, {rs_slice(o)});")
+            oer_rs_checks.append(f"    chk_pick(\"{name}\", &{rs_pick(p)}, {rs_slice(o_std)});")
             c_funcs.append(
                 f"static void tp_{i}(void) {{\n"
                 f"{c_init_pick(p, False)}\n"
                 f"    {{ const uint8_t ru[] = {c_arr(u)}; chk_pick_per(\"{name}\", \"UPER\", ASN1X_UPER, &p, ru, sizeof(ru)); }}\n"
                 f"    {{ const uint8_t ra[] = {c_arr(a)}; chk_pick_per(\"{name}\", \"APER\", ASN1X_APER, &p, ra, sizeof(ra)); }}\n"
                 f"    {{ {c_init_pick(p, True).replace('    ', '')}\n"
-                f"       const uint8_t ro[] = {c_arr(o)}; chk_pick_oer(\"{name}\", &p, ro, sizeof(ro)); }}\n}}"
+                f"       const uint8_t ro[] = {c_arr(o_std)}; chk_pick_oer(\"{name}\", &p, ro, sizeof(ro)); }}\n}}"
             )
             c_calls.append(f"    tp_{i}();")
 
@@ -225,13 +240,13 @@ def main() -> int:
             "  assert_eq!(&dec, exp, \"Msg/{n}/COER: value mismatch\");\n"
             "  let mut b = [0u8; 512]; let mut ow = OerWriter::new(&mut b); exp.encode_oer(&mut ow).unwrap();\n"
             "  let enc = ow.finish();\n"
-            "  assert_eq!(enc, rf, \"Msg/{n}/COER: asn1x={} pycrate={}\", hx(enc), hx(rf));\n}\n"
+            "  assert_eq!(enc, rf, \"Msg/{n}/COER: asn1x={} ref={}\", hx(enc), hx(rf));\n}\n"
             "fn chk_pick(n: &str, exp: &Pick, rf: &[u8]) {\n"
             "  let mut or_ = OerReader::new(rf); let dec = Pick::decode_oer(&mut or_).unwrap();\n"
             "  assert_eq!(&dec, exp, \"Pick/{n}/COER: value mismatch\");\n"
             "  let mut b = [0u8; 512]; let mut ow = OerWriter::new(&mut b); exp.encode_oer(&mut ow).unwrap();\n"
             "  let enc = ow.finish();\n"
-            "  assert_eq!(enc, rf, \"Pick/{n}/COER: asn1x={} pycrate={}\", hx(enc), hx(rf));\n}\n"
+            "  assert_eq!(enc, rf, \"Pick/{n}/COER: asn1x={} ref={}\", hx(enc), hx(rf));\n}\n"
             "fn main() {\n" + "\n".join(oer_rs_checks) + "\n    println!(\"OK: 8 Rust COER bundle8 vectors + v3 skip + charset checks passed!\");\n}\n"
         )
         subprocess.check_call(["cargo", "run", "--quiet"], cwd=h2)
