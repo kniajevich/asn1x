@@ -1,0 +1,50 @@
+-- Realistic V2X-style module covering core ITU-T X.691 UPER/APER constructs
+SampleITS DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+
+Speed ::= INTEGER (-1000..16383)
+
+ExtCounter ::= INTEGER (0..100, ...)
+
+StationType ::= ENUMERATED {
+    unknown(0),
+    passengerCar(5),
+    pedestrian(1),
+    bus(6),
+    ...
+}
+
+ShortTag ::= OCTET STRING (SIZE (2))
+
+DeviceId ::= OCTET STRING (SIZE (4))
+
+Payload ::= OCTET STRING (SIZE (1..64))
+
+VehicleAlert ::= SEQUENCE {
+    stationId   INTEGER (0..65535),
+    active      BOOLEAN,
+    stationType StationType,
+    speed       Speed OPTIONAL,
+    extCount    ExtCounter OPTIONAL,
+    shortTag    ShortTag,
+    deviceId    DeviceId,
+    payload     Payload,
+    ...
+}
+
+AlertChoice ::= CHOICE {
+    alert VehicleAlert,
+    empty NULL,
+    ping  INTEGER (0..255),
+    ...
+}
+
+AlertList ::= SEQUENCE (SIZE (0..16)) OF VehicleAlert
+
+Message ::= SEQUENCE {
+    version INTEGER (0..7),
+    body    AlertChoice,
+    extra   AlertList OPTIONAL,
+    ...
+}
+
+END

@@ -18,3 +18,16 @@ jobs:
         run: cargo test --workspace
       - name: Run CLI selftest
         run: cargo run -p asn1-cli -- selftest
+
+  differential-pycrate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pycrate
+        run: pip install --quiet pycrate
+      - name: Run UPER/APER differential test vs pycrate
+        run: python3 scripts/diff_test_pycrate.py

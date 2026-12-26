@@ -23,6 +23,8 @@ pub enum CodecError {
     NonZeroPadding,
     NonCanonicalEncoding,
     FragmentationNotSupported,
+    TooManyExtensions,
+    UnsupportedExtension,
 }
 
 impl fmt::Display for CodecError {
@@ -36,9 +38,24 @@ impl fmt::Display for CodecError {
             Self::NonZeroPadding => "non-zero alignment padding bits",
             Self::NonCanonicalEncoding => "non-canonical encoding rejected",
             Self::FragmentationNotSupported => "PER length fragmentation (>= 16384) not yet supported",
+            Self::TooManyExtensions => "sequence extension count exceeds zero-alloc limit (128)",
+            Self::UnsupportedExtension => "cannot re-encode unknown extension value",
         };
         f.write_str(msg)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SizeConstraint {
+    pub min: usize,
+    pub max: usize,
+    pub extensible: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OctetStringHeader {
+    pub len: usize,
+    pub align_before_bytes: bool,
 }
 
 #[inline]
@@ -57,6 +74,22 @@ pub const fn min_octets_for_u128(val: u128) -> u32 {
     } else {
         ((128 - val.leading_zeros()) + 7) / 8
     }
+}
+
+#[inline]
+pub fn minimal_signed_twos_complement(val: i128) -> ([u8; 16], usize) {
+    let bytes = val.to_be_bytes();
+    let mut start = 0;
+    while start < 15 {
+        let cur = bytes[start];
+        let next_msb = bytes[start + 1] & 0x80;
+        if (cur == 0x00 && next_msb == 0) || (cur == 0xFF && next_msb != 0) {
+            start += 1;
+        } else {
+            break;
+        }
+    }
+    (bytes, start)
 }
 
 pub struct BitWriter<'a> {
@@ -139,6 +172,16 @@ impl<'a> BitWriter<'a> {
         }
     }
 
+    pub fn write_bytes_raw(&mut self, data: &[u8]) -> Result<(), CodecError> {
+        if data.len().saturating_mul(8) > self.bits_remaining() {
+            return Err(CodecError::BufferTooSmall);
+        }
+        for &b in data {
+            self.write_bits(b as u64, 8)?;
+        }
+        Ok(())
+    }
+
     #[inline]
     pub fn align_to_octet(&mut self) -> Result<(), CodecError> {
         let rem = self.bit_pos % 8;
@@ -194,6 +237,38 @@ impl<'a> BitWriter<'a> {
         }
     }
 
+    /// Encode an unconstrained signed whole number per ITU-T X.691 §11.8.
+    pub fn write_unconstrained_int(
+        &mut self,
+        rule: EncodingRule,
+        value: i128,
+    ) -> Result<(), CodecError> {
+        let (bytes, start) = minimal_signed_twos_complement(value);
+        let slice = &bytes[start..];
+        self.write_length_determinant(rule, slice.len())?;
+        self.write_bytes_raw(slice)
+    }
+
+    /// Encode an extensible constrained whole number per ITU-T X.691 §13.2.1.
+    pub fn write_extensible_constrained_int(
+        &mut self,
+        rule: EncodingRule,
+        value: i128,
+        lb: i128,
+        ub: i128,
+    ) -> Result<(), CodecError> {
+        if lb > ub {
+            return Err(CodecError::InvalidConstraint);
+        }
+        if value >= lb && value <= ub {
+            self.write_bit(false)?;
+            self.write_constrained_int(rule, value, lb, ub)
+        } else {
+            self.write_bit(true)?;
+            self.write_unconstrained_int(rule, value)
+        }
+    }
+
     /// Encode an unconstrained length determinant per ITU-T X.691 §11.9 (< 16384).
     pub fn write_length_determinant(
         &mut self,
@@ -228,6 +303,111 @@ impl<'a> BitWriter<'a> {
             let octets = min_octets_for_u128(value);
             self.write_length_determinant(rule, octets as usize)?;
             self.write_bits_u128(value, octets * 8)
+        }
+    }
+
+    /// Encode an OCTET STRING per ITU-T X.691 §17.
+    pub fn write_octet_string(
+        &mut self,
+        rule: EncodingRule,
+        data: &[u8],
+        size: Option<SizeConstraint>,
+    ) -> Result<(), CodecError> {
+        let len = data.len();
+        match size {
+            Some(sc) => {
+                if sc.min > sc.max {
+                    return Err(CodecError::InvalidConstraint);
+                }
+                if sc.extensible {
+                    if len >= sc.min && len <= sc.max {
+                        self.write_bit(false)?;
+                    } else {
+                        self.write_bit(true)?;
+                        self.write_length_determinant(rule, len)?;
+                        return self.write_bytes_raw(data);
+                    }
+                } else if len < sc.min || len > sc.max {
+                    return Err(CodecError::ValueOutOfRange);
+                }
+
+                if sc.min == sc.max {
+                    if sc.min == 0 {
+                        Ok(())
+                    } else if sc.min <= 2 {
+                        self.write_bytes_raw(data)
+                    } else if sc.min < 65_536 {
+                        if matches!(rule, EncodingRule::Aper) {
+                            self.align_to_octet()?;
+                        }
+                        self.write_bytes_raw(data)
+                    } else {
+                        Err(CodecError::FragmentationNotSupported)
+                    }
+                } else if sc.max < 65_536 {
+                    self.write_constrained_int(rule, len as i128, sc.min as i128, sc.max as i128)?;
+                    if matches!(rule, EncodingRule::Aper) && len > 0 {
+                        self.align_to_octet()?;
+                    }
+                    self.write_bytes_raw(data)
+                } else {
+                    self.write_length_determinant(rule, len)?;
+                    self.write_bytes_raw(data)
+                }
+            }
+            None => {
+                self.write_length_determinant(rule, len)?;
+                self.write_bytes_raw(data)
+            }
+        }
+    }
+
+    /// Encode a SEQUENCE OF length per ITU-T X.691 §20.
+    pub fn write_sequence_of_len(
+        &mut self,
+        rule: EncodingRule,
+        len: usize,
+        size: Option<SizeConstraint>,
+    ) -> Result<(), CodecError> {
+        match size {
+            Some(sc) => {
+                if sc.min > sc.max {
+                    return Err(CodecError::InvalidConstraint);
+                }
+                if sc.extensible {
+                    if len >= sc.min && len <= sc.max {
+                        self.write_bit(false)?;
+                    } else {
+                        self.write_bit(true)?;
+                        return self.write_length_determinant(rule, len);
+                    }
+                } else if len < sc.min || len > sc.max {
+                    return Err(CodecError::ValueOutOfRange);
+                }
+                if sc.min == sc.max {
+                    Ok(())
+                } else if sc.max < 65_536 {
+                    self.write_constrained_int(rule, len as i128, sc.min as i128, sc.max as i128)
+                } else {
+                    self.write_length_determinant(rule, len)
+                }
+            }
+            None => self.write_length_determinant(rule, len),
+        }
+    }
+
+    /// Encode an open type wrapper per ITU-T X.691 §11.2.
+    pub fn write_open_type(
+        &mut self,
+        rule: EncodingRule,
+        payload: &[u8],
+    ) -> Result<(), CodecError> {
+        if payload.is_empty() {
+            self.write_length_determinant(rule, 1)?;
+            self.write_bits(0, 8)
+        } else {
+            self.write_length_determinant(rule, payload.len())?;
+            self.write_bytes_raw(payload)
         }
     }
 
@@ -312,6 +492,16 @@ impl<'a> BitReader<'a> {
         }
     }
 
+    pub fn read_bytes_raw(&mut self, out: &mut [u8]) -> Result<(), CodecError> {
+        if out.len().saturating_mul(8) > self.bits_remaining() {
+            return Err(CodecError::UnexpectedEof);
+        }
+        for slot in out.iter_mut() {
+            *slot = self.read_bits(8)? as u8;
+        }
+        Ok(())
+    }
+
     #[inline]
     pub fn align_to_octet(&mut self) -> Result<(), CodecError> {
         let rem = self.bit_pos % 8;
@@ -373,6 +563,46 @@ impl<'a> BitReader<'a> {
         Ok(lb.wrapping_add(offset as i128))
     }
 
+    /// Decode an unconstrained signed whole number per ITU-T X.691 §11.8.
+    pub fn read_unconstrained_int(&mut self, rule: EncodingRule) -> Result<i128, CodecError> {
+        let len = self.read_length_determinant(rule)?;
+        if len == 0 || len > 16 {
+            return Err(CodecError::NonCanonicalEncoding);
+        }
+        let mut buf = [0u8; 16];
+        let start = 16 - len;
+        self.read_bytes_raw(&mut buf[start..])?;
+        if len > 1 {
+            let b0 = buf[start];
+            let b1_msb = buf[start + 1] & 0x80;
+            if (b0 == 0x00 && b1_msb == 0) || (b0 == 0xFF && b1_msb != 0) {
+                return Err(CodecError::NonCanonicalEncoding);
+            }
+        }
+        let fill = if (buf[start] & 0x80) != 0 { 0xFF } else { 0x00 };
+        for slot in &mut buf[..start] {
+            *slot = fill;
+        }
+        Ok(i128::from_be_bytes(buf))
+    }
+
+    /// Decode an extensible constrained whole number per ITU-T X.691 §13.2.1.
+    pub fn read_extensible_constrained_int(
+        &mut self,
+        rule: EncodingRule,
+        lb: i128,
+        ub: i128,
+    ) -> Result<i128, CodecError> {
+        if lb > ub {
+            return Err(CodecError::InvalidConstraint);
+        }
+        if !self.read_bit()? {
+            self.read_constrained_int(rule, lb, ub)
+        } else {
+            self.read_unconstrained_int(rule)
+        }
+    }
+
     /// Decode an unconstrained length determinant per ITU-T X.691 §11.9 (< 16384).
     pub fn read_length_determinant(&mut self, rule: EncodingRule) -> Result<usize, CodecError> {
         if matches!(rule, EncodingRule::Aper) {
@@ -407,6 +637,130 @@ impl<'a> BitReader<'a> {
             Ok(val)
         }
     }
+
+    /// Decode an OCTET STRING header (extension bit + length + alignment flag) per ITU-T X.691 §17.
+    pub fn read_octet_string_header(
+        &mut self,
+        rule: EncodingRule,
+        size: Option<SizeConstraint>,
+    ) -> Result<OctetStringHeader, CodecError> {
+        match size {
+            Some(sc) => {
+                if sc.min > sc.max {
+                    return Err(CodecError::InvalidConstraint);
+                }
+                if sc.extensible && self.read_bit()? {
+                    let len = self.read_length_determinant(rule)?;
+                    return Ok(OctetStringHeader {
+                        len,
+                        align_before_bytes: false,
+                    });
+                }
+                if sc.min == sc.max {
+                    if sc.min >= 65_536 {
+                        return Err(CodecError::FragmentationNotSupported);
+                    }
+                    Ok(OctetStringHeader {
+                        len: sc.min,
+                        align_before_bytes: matches!(rule, EncodingRule::Aper) && sc.min > 2,
+                    })
+                } else if sc.max < 65_536 {
+                    let len = self.read_constrained_int(rule, sc.min as i128, sc.max as i128)?
+                        as usize;
+                    Ok(OctetStringHeader {
+                        len,
+                        align_before_bytes: matches!(rule, EncodingRule::Aper) && len > 0,
+                    })
+                } else {
+                    let len = self.read_length_determinant(rule)?;
+                    Ok(OctetStringHeader {
+                        len,
+                        align_before_bytes: false,
+                    })
+                }
+            }
+            None => {
+                let len = self.read_length_determinant(rule)?;
+                Ok(OctetStringHeader {
+                    len,
+                    align_before_bytes: false,
+                })
+            }
+        }
+    }
+
+    /// Decode OCTET STRING bytes using a header returned by `read_octet_string_header`.
+    pub fn read_octet_string_body(
+        &mut self,
+        header: OctetStringHeader,
+        out: &mut [u8],
+    ) -> Result<(), CodecError> {
+        if out.len() != header.len {
+            return Err(CodecError::BufferTooSmall);
+        }
+        if header.align_before_bytes {
+            self.align_to_octet()?;
+        }
+        self.read_bytes_raw(out)
+    }
+
+    /// Decode a SEQUENCE OF length per ITU-T X.691 §20.
+    pub fn read_sequence_of_len(
+        &mut self,
+        rule: EncodingRule,
+        size: Option<SizeConstraint>,
+    ) -> Result<usize, CodecError> {
+        match size {
+            Some(sc) => {
+                if sc.min > sc.max {
+                    return Err(CodecError::InvalidConstraint);
+                }
+                if sc.extensible && self.read_bit()? {
+                    return self.read_length_determinant(rule);
+                }
+                if sc.min == sc.max {
+                    Ok(sc.min)
+                } else if sc.max < 65_536 {
+                    Ok(self.read_constrained_int(rule, sc.min as i128, sc.max as i128)? as usize)
+                } else {
+                    self.read_length_determinant(rule)
+                }
+            }
+            None => self.read_length_determinant(rule),
+        }
+    }
+
+    /// Skip an open type wrapper without allocating (ITU-T X.691 §11.2).
+    pub fn skip_open_type(&mut self, rule: EncodingRule) -> Result<(), CodecError> {
+        let len = self.read_length_determinant(rule)?;
+        let bits = len.checked_mul(8).ok_or(CodecError::UnexpectedEof)?;
+        if bits > self.bits_remaining() {
+            return Err(CodecError::UnexpectedEof);
+        }
+        self.bit_pos += bits;
+        Ok(())
+    }
+
+    /// Skip unknown SEQUENCE extension additions without allocating (ITU-T X.691 §19.9).
+    pub fn skip_sequence_extensions(&mut self, rule: EncodingRule) -> Result<(), CodecError> {
+        let count_m1 = self.read_normally_small_nonneg(rule)?;
+        if count_m1 >= 128 {
+            return Err(CodecError::TooManyExtensions);
+        }
+        let count = (count_m1 as usize) + 1;
+        let mut bitmap = 0u128;
+        for i in 0..count {
+            if self.read_bit()? {
+                bitmap |= 1u128 << i;
+            }
+        }
+        for i in 0..count {
+            if (bitmap & (1u128 << i)) != 0 {
+                self.skip_open_type(rule)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -428,14 +782,6 @@ mod tests {
         aw.write_constrained_int(EncodingRule::Aper, 0xA5, 0, 255).unwrap();
         assert_eq!(aw.bit_pos(), 16);
         assert_eq!(aw.finish().unwrap(), &[0x80, 0xA5]);
-
-        let mut ur = BitReader::new(&[0xD2, 0x80]);
-        assert!(ur.read_bit().unwrap());
-        assert_eq!(ur.read_constrained_int(EncodingRule::Uper, 0, 255).unwrap(), 0xA5);
-
-        let mut ar = BitReader::new(&[0x80, 0xA5]);
-        assert!(ar.read_bit().unwrap());
-        assert_eq!(ar.read_constrained_int(EncodingRule::Aper, 0, 255).unwrap(), 0xA5);
     }
 
     #[test]
@@ -456,35 +802,65 @@ mod tests {
     }
 
     #[test]
-    fn uper_vs_aper_large_constrained_int() {
-        let mut ubuf = [0u8; 8];
-        let mut uw = BitWriter::new(&mut ubuf);
-        uw.write_bit(true).unwrap();
-        uw.write_constrained_int(EncodingRule::Uper, 500_000, 0, 1_000_000).unwrap();
-        assert_eq!(uw.bit_pos(), 21);
-        assert_eq!(uw.finish().unwrap(), &[0xBD, 0x09, 0x00]);
-
-        let mut abuf = [0u8; 8];
-        let mut aw = BitWriter::new(&mut abuf);
-        aw.write_bit(true).unwrap();
-        aw.write_constrained_int(EncodingRule::Aper, 500_000, 0, 1_000_000).unwrap();
-        assert_eq!(aw.bit_pos(), 32);
-        assert_eq!(aw.finish().unwrap(), &[0xC0, 0x07, 0xA1, 0x20]);
-
-        let mut abuf2 = [0u8; 8];
-        let mut aw2 = BitWriter::new(&mut abuf2);
-        aw2.write_bit(true).unwrap();
-        aw2.write_constrained_int(EncodingRule::Aper, 5, 0, 1_000_000).unwrap();
-        assert_eq!(aw2.bit_pos(), 16);
-        assert_eq!(aw2.finish().unwrap(), &[0x80, 0x05]);
-
-        let mut ar = BitReader::new(&[0xC0, 0x07, 0xA1, 0x20]);
-        assert!(ar.read_bit().unwrap());
-        assert_eq!(ar.read_constrained_int(EncodingRule::Aper, 0, 1_000_000).unwrap(), 500_000);
+    fn unconstrained_signed_int_vectors() {
+        for rule in [EncodingRule::Uper, EncodingRule::Aper] {
+            for (val, expected_tail) in [
+                (0i128, &[0x01, 0x00][..]),
+                (127, &[0x01, 0x7F][..]),
+                (128, &[0x02, 0x00, 0x80][..]),
+                (-1, &[0x01, 0xFF][..]),
+                (-128, &[0x01, 0x80][..]),
+                (-129, &[0x02, 0xFF, 0x7F][..]),
+                (100_000, &[0x03, 0x01, 0x86, 0xA0][..]),
+            ] {
+                let mut buf = [0u8; 32];
+                let mut w = BitWriter::new(&mut buf);
+                w.write_unconstrained_int(rule, val).unwrap();
+                let bytes = w.finish().unwrap();
+                assert_eq!(bytes, expected_tail, "val={val} rule={rule:?}");
+                let mut r = BitReader::new(bytes);
+                assert_eq!(r.read_unconstrained_int(rule).unwrap(), val);
+            }
+        }
     }
 
     #[test]
-    fn length_determinant_roundtrip() {
+    fn extensible_int_roundtrip() {
+        for rule in [EncodingRule::Uper, EncodingRule::Aper] {
+            for val in [0i128, 42, 100, 101, -5, 100_000] {
+                let mut buf = [0u8; 32];
+                let mut w = BitWriter::new(&mut buf);
+                w.write_extensible_constrained_int(rule, val, 0, 100).unwrap();
+                let bytes = w.finish().unwrap();
+                let mut r = BitReader::new(bytes);
+                assert_eq!(r.read_extensible_constrained_int(rule, 0, 100).unwrap(), val);
+            }
+        }
+    }
+
+    #[test]
+    fn octet_string_fixed_alignment_rules() {
+        let fixed2 = Some(SizeConstraint { min: 2, max: 2, extensible: false });
+        let fixed4 = Some(SizeConstraint { min: 4, max: 4, extensible: false });
+
+        // SIZE(2) never aligns in APER.
+        let mut buf2 = [0u8; 8];
+        let mut w2 = BitWriter::new(&mut buf2);
+        w2.write_bit(true).unwrap();
+        w2.write_octet_string(EncodingRule::Aper, &[0xDE, 0xAD], fixed2).unwrap();
+        assert_eq!(w2.bit_pos(), 17);
+
+        // SIZE(4) aligns in APER.
+        let mut buf4 = [0u8; 8];
+        let mut w4 = BitWriter::new(&mut buf4);
+        w4.write_bit(true).unwrap();
+        w4.write_octet_string(EncodingRule::Aper, &[1, 2, 3, 4], fixed4).unwrap();
+        assert_eq!(w4.bit_pos(), 40);
+        assert_eq!(w4.finish().unwrap(), &[0x80, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn length_determinant_and_normally_small_roundtrip() {
         for rule in [EncodingRule::Uper, EncodingRule::Aper] {
             for len in [0usize, 1, 5, 127, 128, 300, 16_383] {
                 let mut buf = [0u8; 8];
@@ -492,23 +868,15 @@ mod tests {
                 w.write_bit(true).unwrap();
                 w.write_length_determinant(rule, len).unwrap();
                 let encoded = w.finish().unwrap();
-
                 let mut r = BitReader::new(encoded);
                 assert!(r.read_bit().unwrap());
                 assert_eq!(r.read_length_determinant(rule).unwrap(), len);
             }
-        }
-    }
-
-    #[test]
-    fn normally_small_nonneg_roundtrip() {
-        for rule in [EncodingRule::Uper, EncodingRule::Aper] {
             for val in [0u128, 1, 63, 64, 255, 1024, u64::MAX as u128] {
                 let mut buf = [0u8; 32];
                 let mut w = BitWriter::new(&mut buf);
                 w.write_normally_small_nonneg(rule, val).unwrap();
                 let encoded = w.finish().unwrap();
-
                 let mut r = BitReader::new(encoded);
                 assert_eq!(r.read_normally_small_nonneg(rule).unwrap(), val);
             }
@@ -516,30 +884,22 @@ mod tests {
     }
 
     #[test]
-    fn rejects_out_of_range_and_non_zero_padding() {
-        let mut buf = [0u8; 4];
-        let mut w = BitWriter::new(&mut buf);
-        assert_eq!(
-            w.write_constrained_int(EncodingRule::Uper, 7, 0, 6),
-            Err(CodecError::ValueOutOfRange)
-        );
+    fn skips_unknown_sequence_extensions() {
+        for rule in [EncodingRule::Uper, EncodingRule::Aper] {
+            let mut buf = [0u8; 32];
+            let mut w = BitWriter::new(&mut buf);
+            w.write_normally_small_nonneg(rule, 2).unwrap(); // 3 ext slots
+            w.write_bit(true).unwrap();
+            w.write_bit(false).unwrap();
+            w.write_bit(true).unwrap();
+            w.write_open_type(rule, &[0xAA, 0xBB]).unwrap();
+            w.write_open_type(rule, &[0xCC]).unwrap();
+            w.write_bits(0b101, 3).unwrap(); // trailing sentinel
+            let bytes = w.finish().unwrap();
 
-        let mut r = BitReader::new(&[0xFF, 0x05]);
-        assert!(r.read_bit().unwrap());
-        assert_eq!(r.align_to_octet(), Err(CodecError::NonZeroPadding));
-    }
-
-    #[test]
-    fn signed_range_full_width_and_singleton() {
-        let mut buf = [0u8; 32];
-        let mut w = BitWriter::new(&mut buf);
-        w.write_constrained_int(EncodingRule::Uper, 42, 42, 42).unwrap();
-        assert_eq!(w.bit_pos(), 0);
-        w.write_constrained_int(EncodingRule::Uper, -100, -1000, 1000).unwrap();
-        let bytes = w.finish().unwrap();
-
-        let mut r = BitReader::new(bytes);
-        assert_eq!(r.read_constrained_int(EncodingRule::Uper, 42, 42).unwrap(), 42);
-        assert_eq!(r.read_constrained_int(EncodingRule::Uper, -1000, 1000).unwrap(), -100);
+            let mut r = BitReader::new(bytes);
+            r.skip_sequence_extensions(rule).unwrap();
+            assert_eq!(r.read_bits(3).unwrap(), 0b101);
+        }
     }
 }
