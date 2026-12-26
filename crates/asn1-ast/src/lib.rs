@@ -78,17 +78,29 @@ pub enum TypeExpr {
     },
     Ia5String {
         size: Option<IntRange>,
+        from: Option<Vec<u8>>,
     },
     Utf8String {
         size: Option<IntRange>,
     },
     VisibleString {
         size: Option<IntRange>,
+        from: Option<Vec<u8>>,
     },
     PrintableString {
         size: Option<IntRange>,
+        from: Option<Vec<u8>>,
+    },
+    NumericString {
+        size: Option<IntRange>,
+        from: Option<Vec<u8>>,
     },
     Sequence {
+        fields: Vec<Field>,
+        extensible: bool,
+        extensions: Vec<ExtItem>,
+    },
+    Set {
         fields: Vec<Field>,
         extensible: bool,
         extensions: Vec<ExtItem>,
@@ -99,6 +111,10 @@ pub enum TypeExpr {
         extensions: Vec<ExtItem>,
     },
     SequenceOf {
+        size: Option<IntRange>,
+        element: Box<TypeExpr>,
+    },
+    SetOf {
         size: Option<IntRange>,
         element: Box<TypeExpr>,
     },

@@ -34,6 +34,8 @@ enum TokenKind {
     RBracket2,
     Comma,
     Semi,
+    Pipe,
+    Caret,
     DotDot,
     Ellipsis,
     Eof,
@@ -93,6 +95,8 @@ impl<'a> Lexer<'a> {
                 b']' if self.peek_at(1) == Some(b']') => { self.bump(); self.bump(); TokenKind::RBracket2 }
                 b',' => { self.bump(); TokenKind::Comma }
                 b';' => { self.bump(); TokenKind::Semi }
+                b'|' => { self.bump(); TokenKind::Pipe }
+                b'^' => { self.bump(); TokenKind::Caret }
                 b':' if self.peek_at(1) == Some(b':') && self.peek_at(2) == Some(b'=') => {
                     self.bump(); self.bump(); self.bump(); TokenKind::Assign
                 }
@@ -219,6 +223,76 @@ impl Parser {
         Ok(Some(range))
     }
 
+    fn parse_from_constraint(&mut self) -> Result<Vec<u8>, ParseError> {
+        self.expect_keyword("FROM")?;
+        self.expect(TokenKind::LParen)?;
+        let mut chars = Vec::new();
+        loop {
+            let s = match self.peek().kind.clone() {
+                TokenKind::Str(s) => { self.bump(); s }
+                _ => return Err(self.err("expected string literal in FROM constraint")),
+            };
+            if self.peek().kind == TokenKind::DotDot {
+                self.bump();
+                let end_s = match self.peek().kind.clone() {
+                    TokenKind::Str(s) => { self.bump(); s }
+                    _ => return Err(self.err("expected end string literal in FROM range")),
+                };
+                let start_b = s.as_bytes();
+                let end_b = end_s.as_bytes();
+                if start_b.len() != 1 || end_b.len() != 1 {
+                    return Err(self.err("FROM range bounds must be single ASCII characters"));
+                }
+                let (lo, hi) = (start_b[0], end_b[0]);
+                if lo > hi || hi > 127 {
+                    return Err(self.err("invalid ASCII character range in FROM constraint"));
+                }
+                for ch in lo..=hi { chars.push(ch); }
+            } else {
+                for &b in s.as_bytes() {
+                    if b > 127 { return Err(self.err("non-ASCII character in FROM constraint")); }
+                    chars.push(b);
+                }
+            }
+            if self.peek().kind == TokenKind::Pipe || self.is_keyword("UNION") {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        self.expect(TokenKind::RParen)?;
+        if chars.is_empty() { return Err(self.err("empty FROM alphabet constraint")); }
+        chars.sort_unstable();
+        chars.dedup();
+        Ok(chars)
+    }
+
+    fn parse_string_constraints(&mut self) -> Result<(Option<IntRange>, Option<Vec<u8>>), ParseError> {
+        let mut size = None;
+        let mut from = None;
+        while self.peek().kind == TokenKind::LParen {
+            self.bump();
+            loop {
+                if self.eat_keyword("SIZE") {
+                    if size.is_some() { return Err(self.err("duplicate SIZE constraint")); }
+                    size = Some(self.parse_int_range_constraint()?);
+                } else if self.is_keyword("FROM") {
+                    if from.is_some() { return Err(self.err("duplicate FROM constraint")); }
+                    from = Some(self.parse_from_constraint()?);
+                } else {
+                    return Err(self.err("expected `SIZE` or `FROM` constraint"));
+                }
+                if self.peek().kind == TokenKind::Caret || self.is_keyword("INTERSECTION") {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+            self.expect(TokenKind::RParen)?;
+        }
+        Ok((size, from))
+    }
+
     fn parse_named_numbers(&mut self) -> Result<(Vec<NamedNumber>, bool), ParseError> {
         self.expect(TokenKind::LBrace)?;
         let (mut items, mut ext) = (Vec::new(), false);
@@ -304,10 +378,11 @@ impl Parser {
             let named = if self.peek().kind == TokenKind::LBrace { self.parse_named_numbers()?.0 } else { Vec::new() };
             return Ok(TypeExpr::BitString { size: self.parse_size_constraint()?, named });
         }
-        if self.eat_keyword("IA5String") { return Ok(TypeExpr::Ia5String { size: self.parse_size_constraint()? }); }
+        if self.eat_keyword("IA5String") { let (size, from) = self.parse_string_constraints()?; return Ok(TypeExpr::Ia5String { size, from }); }
         if self.eat_keyword("UTF8String") { return Ok(TypeExpr::Utf8String { size: self.parse_size_constraint()? }); }
-        if self.eat_keyword("VisibleString") { return Ok(TypeExpr::VisibleString { size: self.parse_size_constraint()? }); }
-        if self.eat_keyword("PrintableString") { return Ok(TypeExpr::PrintableString { size: self.parse_size_constraint()? }); }
+        if self.eat_keyword("VisibleString") { let (size, from) = self.parse_string_constraints()?; return Ok(TypeExpr::VisibleString { size, from }); }
+        if self.eat_keyword("PrintableString") { let (size, from) = self.parse_string_constraints()?; return Ok(TypeExpr::PrintableString { size, from }); }
+        if self.eat_keyword("NumericString") { let (size, from) = self.parse_string_constraints()?; return Ok(TypeExpr::NumericString { size, from }); }
         if self.eat_keyword("CHOICE") { let (alternatives, extensible, extensions) = self.parse_field_list()?; return Ok(TypeExpr::Choice { alternatives, extensible, extensions }); }
         if self.eat_keyword("SEQUENCE") {
             let size = self.parse_size_constraint()?;
@@ -315,6 +390,13 @@ impl Parser {
             if size.is_some() { return Err(self.err("expected `OF` after `SEQUENCE (SIZE ...)`")); }
             let (fields, extensible, extensions) = self.parse_field_list()?;
             return Ok(TypeExpr::Sequence { fields, extensible, extensions });
+        }
+        if self.eat_keyword("SET") {
+            let size = self.parse_size_constraint()?;
+            if self.eat_keyword("OF") { return Ok(TypeExpr::SetOf { size, element: Box::new(self.parse_type()?) }); }
+            if size.is_some() { return Err(self.err("expected `OF` after `SET (SIZE ...)`")); }
+            let (fields, extensible, extensions) = self.parse_field_list()?;
+            return Ok(TypeExpr::Set { fields, extensible, extensions });
         }
         Ok(TypeExpr::Reference(self.expect_ident()?))
     }
@@ -403,5 +485,30 @@ mod tests {
             }
             other => panic!("expected Choice, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_numeric_from_and_set() {
+        let src = r#"
+            Demo9 DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+            Pin ::= NumericString (SIZE (1..12))
+            HexCode ::= IA5String (FROM ("0".."9" | "A".."F")) (SIZE (2..8))
+            Short ::= VisibleString (SIZE (1..4)) (FROM ("a".."c"))
+            Tag ::= PrintableString (FROM ("X" | "Y" | "Z") ^ SIZE (1..3))
+            BoxSet ::= SET {
+                a BOOLEAN,
+                b INTEGER (0..7),
+                ...
+            }
+            FlagSet ::= SET (SIZE (1..4)) OF BOOLEAN
+            END
+        "#;
+        let m = parse_module(src).expect("parse failed");
+        assert!(matches!(&m.assignments[0].ty, TypeExpr::NumericString { size: Some(r), from: None } if r.min == 1 && r.max == 12));
+        assert!(matches!(&m.assignments[1].ty, TypeExpr::Ia5String { size: Some(r), from: Some(a) } if r.min == 2 && r.max == 8 && a == b"0123456789ABCDEF"));
+        assert!(matches!(&m.assignments[2].ty, TypeExpr::VisibleString { size: Some(r), from: Some(a) } if r.min == 1 && r.max == 4 && a == b"abc"));
+        assert!(matches!(&m.assignments[3].ty, TypeExpr::PrintableString { size: Some(r), from: Some(a) } if r.min == 1 && r.max == 3 && a == b"XYZ"));
+        assert!(matches!(&m.assignments[4].ty, TypeExpr::Set { fields, extensible: true, .. } if fields.len() == 2));
+        assert!(matches!(&m.assignments[5].ty, TypeExpr::SetOf { size: Some(r), .. } if r.min == 1 && r.max == 4));
     }
 }
