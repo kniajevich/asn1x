@@ -38,7 +38,11 @@ def gen(subcmd, *args):
 def main():
     global ASN1X_BIN
     run(["cargo", "build", "-p", "asn1-cli", "--quiet"], cwd=ROOT)
-    ASN1X_BIN = ROOT / "target" / "debug" / "asn1x"
+    for cand in (ROOT / "target" / "debug" / "asn1-cli", ROOT / "target" / "debug" / "asn1x"):
+        if cand.exists():
+            ASN1X_BIN = cand
+            break
+    assert ASN1X_BIN is not None, "compiled asn1-cli binary not found in target/debug"
 
     f_common = FIXTURES / "bundle11_common.asn"
     f_main = FIXTURES / "bundle11_main.asn"
