@@ -1,0 +1,83 @@
+/* ETSI ITS CAM/DENM smoke fragment */
+ETSI-ITS-Smoke { itu-t (0) identified-organization (4) etsi (0) itsDomain (5) wg1 (1) en (302637) cam (2) version (2) }
+DEFINITIONS AUTOMATIC TAGS ::=
+BEGIN
+
+EXPORTS CAM-PDU, DENM-PDU;
+
+IMPORTS
+    ItsPduHeader, ReferencePosition, AccelerationControl, CauseCode
+    FROM ITS-Container-Smoke { itu-t (0) identified-organization (4) etsi (0) itsDomain (5) wg1 (1) ts (102894) cdd (2) version (2) };
+
+BasicVehicleContainerHighFrequency ::= SEQUENCE {
+    heading INTEGER (0..3601),
+    speed INTEGER (0..16383),
+    accelerationControl AccelerationControl OPTIONAL,
+    ...
+}
+
+CAM-PDU ::= SEQUENCE {
+    header ItsPduHeader,
+    genDeltaTime INTEGER (0..65535),
+    refPos ReferencePosition,
+    highFreq BasicVehicleContainerHighFrequency,
+    ...
+}
+
+DENM-PDU ::= SEQUENCE {
+    header ItsPduHeader,
+    eventPosition ReferencePosition,
+    eventType CauseCode OPTIONAL,
+    ...,
+    [[ validityDuration INTEGER (0..86400) ]],
+    ...
+}
+
+END
+
+/* 3GPP NGAP/RRC smoke fragment */
+NGAP-RRC-Smoke { itu-t (0) identified-organization (4) etsi (0) mobileDomain (0) threegpp (1) ngap (1) }
+DEFINITIONS AUTOMATIC TAGS ::=
+BEGIN
+
+Criticality ::= ENUMERATED { reject, ignore, notify }
+ProtocolIE-ID ::= INTEGER (0..65535)
+AMF-UE-NGAP-ID ::= INTEGER (0..1099511627775)
+RAN-UE-NGAP-ID ::= INTEGER (0..4294967295)
+RRC-EstablishCause ::= ENUMERATED { emergency, highPriorityAccess, mt-Access, mo-Signalling, mo-Data, ... }
+
+NGAP-PROTOCOL-IES ::= CLASS {
+    &id ProtocolIE-ID UNIQUE,
+    &criticality Criticality,
+    &Value
+} WITH SYNTAX {
+    ID &id
+    CRITICALITY &criticality
+    TYPE &Value
+}
+
+ie-AmfUeId NGAP-PROTOCOL-IES ::= { ID 10 CRITICALITY reject TYPE AMF-UE-NGAP-ID }
+ie-RanUeId NGAP-PROTOCOL-IES ::= { ID 85 CRITICALITY reject TYPE RAN-UE-NGAP-ID }
+ie-Cause NGAP-PROTOCOL-IES ::= { ID 15 CRITICALITY ignore TYPE RRC-EstablishCause }
+
+InitialUEMessage-IEs NGAP-PROTOCOL-IES ::= {
+    ie-AmfUeId |
+    ie-RanUeId |
+    ie-Cause,
+    ...
+}
+
+ProtocolIE-Field ::= SEQUENCE {
+    id NGAP-PROTOCOL-IES.&id ({InitialUEMessage-IEs}),
+    criticality NGAP-PROTOCOL-IES.&criticality ({InitialUEMessage-IEs}{@id}),
+    value NGAP-PROTOCOL-IES.&Value ({InitialUEMessage-IEs}{@id})
+}
+
+NGAP-InitialUEMessage ::= SEQUENCE {
+    protocolIEs SEQUENCE (SIZE (0..8)) OF ProtocolIE-Field,
+    ...
+}
+
+RRC-Container ::= OCTET STRING (CONTAINING RRC-EstablishCause)
+
+END
