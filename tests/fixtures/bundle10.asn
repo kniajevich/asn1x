@@ -14,7 +14,7 @@ MyIEs MY-IE ::= {
     ie-Count |
     { ID 2 TYPE BOOLEAN } |
     { ID 3 TYPE VisibleString (SIZE (1..16)) } |
-    { &id 4, &Value NULL },
+    { ID 4 TYPE NULL },
     ...
 }
 
