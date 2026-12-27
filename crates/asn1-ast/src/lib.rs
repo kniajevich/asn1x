@@ -8,10 +8,17 @@ pub enum TaggingMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportGroup {
+    pub symbols: Vec<String>,
+    pub from_module: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Module {
     pub name: String,
     pub tagging: TaggingMode,
     pub extensibility_implied: bool,
+    pub imports: Vec<ImportGroup>,
     pub assignments: Vec<Assignment>,
 }
 
