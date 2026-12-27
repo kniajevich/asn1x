@@ -914,7 +914,7 @@ mod tests {
             }],
         };
         let code = generate_rust_types_spec(&spec);
-        assert!(code.contains("pub enum ProtocolIeValue"));
+        assert!(code.contains("pub enum ProtocolIEValue"));
         assert!(code.contains("IeCount(bool)"));
         assert!(code.contains("pub struct Wrap(pub bool);"));
     }
