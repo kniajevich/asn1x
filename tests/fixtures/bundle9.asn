@@ -1,0 +1,18 @@
+Bundle9Demo DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+
+BigOctet ::= OCTET STRING (SIZE (0..70000))
+MedOctet ::= OCTET STRING (SIZE (0..20000))
+BigBits ::= BIT STRING (SIZE (0..70000))
+BigUtf8 ::= UTF8String (SIZE (0..20000))
+Pin ::= NumericString (SIZE (1..16))
+Hex ::= IA5String (FROM ("0".."9" | "A".."F") ^ SIZE (2..8))
+
+SetMsg ::= SET {
+    flag BOOLEAN,
+    count INTEGER (0..255),
+    pin Pin
+}
+
+FlagSet ::= SET OF INTEGER (0..15)
+
+END
