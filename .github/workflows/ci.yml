@@ -41,3 +41,5 @@ jobs:
         run: python3 scripts/diff_test_bundle9.py
       - name: Run bundle10 test (CLASS, ObjectSet, OpenType, CONTAINING)
         run: python3 scripts/diff_test_bundle10.py
+      - name: Run bundle11 test (IMPORTS, recursion, ETSI ITS & 3GPP smoke)
+        run: python3 scripts/diff_test_bundle11.py
