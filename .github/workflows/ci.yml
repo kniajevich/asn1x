@@ -37,3 +37,5 @@ jobs:
         run: python3 scripts/diff_test_ext.py
       - name: Run bundle8 test (DEFAULT, Visible/PrintableString, CHOICE ext)
         run: python3 scripts/diff_test_bundle8.py
+      - name: Run bundle9 test (fragmentation, NumericString, FROM, SET/SET OF)
+        run: python3 scripts/diff_test_bundle9.py
