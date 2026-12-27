@@ -1,11 +1,14 @@
-//! Lexer and recursive-descent parser for ITU-T X.680 / X.681 / X.682 ASN.1.
+//! Lexer, recursive-descent parser, and multi-file IMPORTS resolver for ITU-T X.680 / X.681 / X.682 ASN.1.
 
 use asn1_ast::{
-    Assignment, ClassField, DefaultValue, ExtItem, Field, InfoObject, InfoObjectClass,
-    InfoObjectSet, IntRange, Module, NamedNumber, ObjectFieldVal, ObjectSetEntry, Spec,
-    SyntaxToken, TaggingMode, TypeExpr,
+    Assignment, ClassField, DefaultValue, ExtItem, Field, ImportGroup, InfoObject,
+    InfoObjectClass, InfoObjectSet, IntRange, Module, NamedNumber, ObjectFieldVal,
+    ObjectSetEntry, Spec, SyntaxToken, TaggingMode, TypeExpr,
 };
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseError {
@@ -21,6 +24,19 @@ impl fmt::Display for ParseError {
 }
 
 impl std::error::Error for ParseError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolveError {
+    pub message: String,
+}
+
+impl fmt::Display for ResolveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for ResolveError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TokenKind {
@@ -69,7 +85,7 @@ impl<'a> Lexer<'a> {
         ParseError { message: msg.into(), line: self.line, col: self.col }
     }
 
-    fn skip_ws_and_comments(&mut self) {
+    fn skip_ws_and_comments(&mut self) -> Result<(), ParseError> {
         loop {
             while self.peek().is_some_and(|b| b.is_ascii_whitespace()) { self.bump(); }
             if self.peek() == Some(b'-') && self.peek_at(1) == Some(b'-') {
@@ -80,14 +96,28 @@ impl<'a> Lexer<'a> {
                 }
                 continue;
             }
+            if self.peek() == Some(b'/') && self.peek_at(1) == Some(b'*') {
+                self.bump(); self.bump();
+                let mut depth = 1usize;
+                while depth > 0 {
+                    match (self.peek(), self.peek_at(1)) {
+                        (Some(b'/'), Some(b'*')) => { self.bump(); self.bump(); depth += 1; }
+                        (Some(b'*'), Some(b'/')) => { self.bump(); self.bump(); depth -= 1; }
+                        (Some(_), _) => { self.bump(); }
+                        (None, _) => return Err(self.err("unterminated block comment")),
+                    }
+                }
+                continue;
+            }
             break;
         }
+        Ok(())
     }
 
     fn tokenize(mut self) -> Result<Vec<Token>, ParseError> {
         let mut tokens = Vec::new();
         loop {
-            self.skip_ws_and_comments();
+            self.skip_ws_and_comments()?;
             let (line, col) = (self.line, self.col);
             let Some(b) = self.peek() else {
                 tokens.push(Token { kind: TokenKind::Eof, line, col });
@@ -164,10 +194,35 @@ impl<'a> Lexer<'a> {
     }
 }
 
-struct Parser { tokens: Vec<Token>, pos: usize }
+struct Parser {
+    tokens: Vec<Token>,
+    pos: usize,
+    ext_classes: Vec<InfoObjectClass>,
+    ext_constants: HashMap<String, i128>,
+    local_constants: HashMap<String, i128>,
+}
 
 impl Parser {
-    fn new(tokens: Vec<Token>) -> Self { Self { tokens, pos: 0 } }
+    fn new(tokens: Vec<Token>) -> Self {
+        Self {
+            tokens,
+            pos: 0,
+            ext_classes: Vec::new(),
+            ext_constants: HashMap::new(),
+            local_constants: HashMap::new(),
+        }
+    }
+
+    fn with_context(tokens: Vec<Token>, ext_classes: &[InfoObjectClass], ext_constants: &[(String, i128)]) -> Self {
+        Self {
+            tokens,
+            pos: 0,
+            ext_classes: ext_classes.to_vec(),
+            ext_constants: ext_constants.iter().cloned().collect(),
+            local_constants: HashMap::new(),
+        }
+    }
+
     fn peek(&self) -> &Token { self.tokens.get(self.pos).unwrap_or_else(|| self.tokens.last().unwrap()) }
     fn peek_at(&self, offset: usize) -> &Token { self.tokens.get(self.pos + offset).unwrap_or_else(|| self.tokens.last().unwrap()) }
     fn bump(&mut self) -> Token {
@@ -188,11 +243,44 @@ impl Parser {
     fn expect_ident(&mut self) -> Result<String, ParseError> {
         match self.peek().kind.clone() { TokenKind::Ident(s) => { self.bump(); Ok(s) }, _ => Err(self.err("expected identifier")) }
     }
-    fn expect_number(&mut self) -> Result<i128, ParseError> {
-        match self.peek().kind { TokenKind::Number(n) => { self.bump(); Ok(n) }, _ => Err(self.err("expected integer literal")) }
-    }
     fn expect(&mut self, exp: TokenKind) -> Result<(), ParseError> {
         if self.peek().kind == exp { self.bump(); Ok(()) } else { Err(self.err(format!("expected {exp:?}, got {:?}", self.peek().kind))) }
+    }
+
+    fn lookup_constant(&self, name: &str) -> Option<i128> {
+        self.local_constants.get(name).or_else(|| self.ext_constants.get(name)).copied()
+    }
+
+    fn parse_int_value(&mut self) -> Result<i128, ParseError> {
+        match self.peek().kind.clone() {
+            TokenKind::Number(n) => { self.bump(); Ok(n) }
+            TokenKind::Ident(s) => {
+                if let Some(v) = self.lookup_constant(&s) {
+                    self.bump();
+                    Ok(v)
+                } else {
+                    Err(self.err(format!("expected integer literal (unknown constant `{s}`)")))
+                }
+            }
+            _ => Err(self.err("expected integer literal")),
+        }
+    }
+
+    fn skip_balanced(&mut self, open: TokenKind, close: TokenKind) -> Result<(), ParseError> {
+        self.expect(open.clone())?;
+        let mut depth = 1usize;
+        while depth > 0 && self.peek().kind != TokenKind::Eof {
+            if self.peek().kind == open { depth += 1; }
+            else if self.peek().kind == close { depth -= 1; }
+            self.bump();
+        }
+        if depth != 0 { return Err(self.err(format!("unclosed {open:?}"))); }
+        Ok(())
+    }
+
+    fn find_class<'a>(&'a self, local: &'a [InfoObjectClass], name: &str) -> Option<&'a InfoObjectClass> {
+        local.iter().find(|c| c.name == name)
+            .or_else(|| self.ext_classes.iter().find(|c| c.name == name))
     }
 
     fn parse_syntax_tokens(&mut self, end: &TokenKind) -> Result<Vec<SyntaxToken>, ParseError> {
@@ -226,6 +314,7 @@ impl Parser {
             let ty = if matches!(self.peek().kind, TokenKind::Comma | TokenKind::RBrace)
                 || self.is_keyword("UNIQUE")
                 || self.is_keyword("OPTIONAL")
+                || self.is_keyword("DEFAULT")
             {
                 None
             } else {
@@ -235,6 +324,7 @@ impl Parser {
             loop {
                 if self.eat_keyword("UNIQUE") { unique = true; }
                 else if self.eat_keyword("OPTIONAL") { optional = true; }
+                else if self.eat_keyword("DEFAULT") { self.bump(); }
                 else { break; }
             }
             fields.push(ClassField { name: fname, ty, unique, optional });
@@ -373,8 +463,45 @@ impl Parser {
         Ok(InfoObjectSet { name, class_name, entries, extensible })
     }
 
+    fn parse_imports(&mut self) -> Result<Vec<ImportGroup>, ParseError> {
+        let mut imports = Vec::new();
+        while self.peek().kind != TokenKind::Semi && self.peek().kind != TokenKind::Eof {
+            let mut symbols = Vec::new();
+            loop {
+                if self.peek().kind == TokenKind::Semi || self.peek().kind == TokenKind::Eof {
+                    break;
+                }
+                let sym = self.expect_ident()?;
+                if self.peek().kind == TokenKind::LBrace && self.peek_at(1).kind == TokenKind::RBrace {
+                    self.bump();
+                    self.bump();
+                }
+                symbols.push(sym);
+                if self.peek().kind == TokenKind::Comma {
+                    self.bump();
+                    continue;
+                }
+                if self.eat_keyword("FROM") {
+                    let from_module = self.expect_ident()?;
+                    if self.peek().kind == TokenKind::LBrace {
+                        self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace)?;
+                    }
+                    imports.push(ImportGroup { symbols, from_module });
+                    break;
+                }
+                return Err(self.err("expected `,` or `FROM` in IMPORTS"));
+            }
+        }
+        self.expect(TokenKind::Semi)?;
+        Ok(imports)
+    }
+
     fn parse_spec_inner(&mut self) -> Result<Spec, ParseError> {
+        self.local_constants.clear();
         let name = self.expect_ident()?;
+        if self.peek().kind == TokenKind::LBrace {
+            self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace)?;
+        }
         self.expect_keyword("DEFINITIONS")?;
         let mut tagging = TaggingMode::Explicit;
         if self.eat_keyword("AUTOMATIC") { self.expect_keyword("TAGS")?; tagging = TaggingMode::Automatic; }
@@ -384,10 +511,15 @@ impl Parser {
         if self.eat_keyword("EXTENSIBILITY") { self.expect_keyword("IMPLIED")?; extensibility_implied = true; }
         self.expect(TokenKind::Assign)?;
         self.expect_keyword("BEGIN")?;
-        if self.eat_keyword("IMPORTS") {
+        if self.eat_keyword("EXPORTS") {
             while self.peek().kind != TokenKind::Semi && self.peek().kind != TokenKind::Eof { self.bump(); }
             self.expect(TokenKind::Semi)?;
         }
+        let imports = if self.eat_keyword("IMPORTS") {
+            self.parse_imports()?
+        } else {
+            Vec::new()
+        };
         let mut assignments = Vec::new();
         let mut classes: Vec<InfoObjectClass> = Vec::new();
         let mut objects = Vec::new();
@@ -401,10 +533,15 @@ impl Parser {
                 } else {
                     assignments.push(Assignment { name: item_name, ty: self.parse_type()? });
                 }
+            } else if self.is_keyword("INTEGER") && self.peek_at(1).kind == TokenKind::Assign {
+                self.bump();
+                self.bump();
+                let val = self.parse_int_value()?;
+                self.local_constants.insert(item_name, val);
             } else {
                 let class_name = self.expect_ident()?;
                 self.expect(TokenKind::Assign)?;
-                let cls = classes.iter().find(|c| c.name == class_name).cloned();
+                let cls = self.find_class(&classes, &class_name).cloned();
                 if self.is_object_set_body() {
                     object_sets.push(self.parse_object_set(item_name, class_name, cls.as_ref())?);
                 } else {
@@ -415,7 +552,7 @@ impl Parser {
         }
         self.expect_keyword("END")?;
         Ok(Spec {
-            module: Module { name, tagging, extensibility_implied, assignments },
+            module: Module { name, tagging, extensibility_implied, imports, assignments },
             classes,
             objects,
             object_sets,
@@ -424,8 +561,8 @@ impl Parser {
 
     fn parse_int_range_constraint(&mut self) -> Result<IntRange, ParseError> {
         self.expect(TokenKind::LParen)?;
-        let min = self.expect_number()?;
-        let max = if self.peek().kind == TokenKind::DotDot { self.bump(); self.expect_number()? } else { min };
+        let min = self.parse_int_value()?;
+        let max = if self.peek().kind == TokenKind::DotDot { self.bump(); self.parse_int_value()? } else { min };
         let extensible = if self.peek().kind == TokenKind::Comma { self.bump(); self.expect(TokenKind::Ellipsis)?; true } else { false };
         self.expect(TokenKind::RParen)?;
         Ok(IntRange { min, max, extensible })
@@ -535,7 +672,7 @@ impl Parser {
             else {
                 let name = self.expect_ident()?;
                 let value = if self.peek().kind == TokenKind::LParen {
-                    self.bump(); let v = self.expect_number()?; self.expect(TokenKind::RParen)?; Some(v)
+                    self.bump(); let v = self.parse_int_value()?; self.expect(TokenKind::RParen)?; Some(v)
                 } else { None };
                 items.push(NamedNumber { name, value });
             }
@@ -598,6 +735,10 @@ impl Parser {
     }
 
     fn parse_type(&mut self) -> Result<TypeExpr, ParseError> {
+        while self.peek().kind == TokenKind::LBracket {
+            self.skip_balanced(TokenKind::LBracket, TokenKind::RBracket)?;
+            let _ = self.eat_keyword("IMPLICIT") || self.eat_keyword("EXPLICIT");
+        }
         if self.eat_keyword("BOOLEAN") { return Ok(TypeExpr::Boolean); }
         if self.eat_keyword("NULL") { return Ok(TypeExpr::Null); }
         if self.eat_keyword("INTEGER") {
@@ -671,12 +812,442 @@ impl Parser {
     }
 }
 
+struct PreScanResult {
+    classes: Vec<InfoObjectClass>,
+    constants: Vec<(String, i128)>,
+    const_names_by_module: HashMap<String, Vec<String>>,
+}
+
+fn extract_module_headers(tokens: &[Token]) -> Vec<(String, Vec<ImportGroup>)> {
+    let mut p = Parser::new(tokens.to_vec());
+    let mut out = Vec::new();
+    while p.peek().kind != TokenKind::Eof {
+        let TokenKind::Ident(mod_name) = p.peek().kind.clone() else { p.bump(); continue; };
+        let saved = p.pos;
+        p.bump();
+        if p.peek().kind == TokenKind::LBrace {
+            if p.skip_balanced(TokenKind::LBrace, TokenKind::RBrace).is_err() { p.pos = saved + 1; continue; }
+        }
+        if !p.eat_keyword("DEFINITIONS") { p.pos = saved + 1; continue; }
+        while !p.is_keyword("BEGIN") && p.peek().kind != TokenKind::Eof { p.bump(); }
+        if !p.eat_keyword("BEGIN") { break; }
+        if p.eat_keyword("EXPORTS") {
+            while p.peek().kind != TokenKind::Semi && p.peek().kind != TokenKind::Eof { p.bump(); }
+            let _ = p.expect(TokenKind::Semi);
+        }
+        let imports = if p.eat_keyword("IMPORTS") {
+            p.parse_imports().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        out.push((mod_name, imports));
+        while !p.is_keyword("END") && p.peek().kind != TokenKind::Eof { p.bump(); }
+        let _ = p.eat_keyword("END");
+    }
+    out
+}
+
+fn prescan_tokens(tokens: &[Token]) -> PreScanResult {
+    let mut p = Parser::new(tokens.to_vec());
+    let mut classes = Vec::new();
+    let mut constants = Vec::new();
+    let mut const_names_by_module: HashMap<String, Vec<String>> = HashMap::new();
+    while p.peek().kind != TokenKind::Eof {
+        let TokenKind::Ident(mod_name) = p.peek().kind.clone() else { p.bump(); continue; };
+        p.bump();
+        if p.peek().kind == TokenKind::LBrace {
+            let _ = p.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
+        }
+        if !p.eat_keyword("DEFINITIONS") { continue; }
+        while !p.is_keyword("BEGIN") && p.peek().kind != TokenKind::Eof { p.bump(); }
+        if !p.eat_keyword("BEGIN") { break; }
+        if p.eat_keyword("EXPORTS") {
+            while p.peek().kind != TokenKind::Semi && p.peek().kind != TokenKind::Eof { p.bump(); }
+            let _ = p.expect(TokenKind::Semi);
+        }
+        if p.eat_keyword("IMPORTS") {
+            while p.peek().kind != TokenKind::Semi && p.peek().kind != TokenKind::Eof { p.bump(); }
+            let _ = p.expect(TokenKind::Semi);
+        }
+        let mod_consts = const_names_by_module.entry(mod_name).or_default();
+        while !p.is_keyword("END") && p.peek().kind != TokenKind::Eof {
+            match p.peek().kind.clone() {
+                TokenKind::Ident(item_name) if p.peek_at(1).kind == TokenKind::Assign && p.is_keyword_at(2, "CLASS") => {
+                    p.bump(); p.bump(); p.bump();
+                    if let Ok(cls) = p.parse_class_def(item_name) {
+                        classes.push(cls);
+                    }
+                }
+                TokenKind::Ident(item_name) if p.is_keyword_at(1, "INTEGER") && p.peek_at(2).kind == TokenKind::Assign => {
+                    if let TokenKind::Number(n) = p.peek_at(3).kind {
+                        p.bump(); p.bump(); p.bump(); p.bump();
+                        constants.push((item_name.clone(), n));
+                        p.local_constants.insert(item_name.clone(), n);
+                        mod_consts.push(item_name);
+                    } else {
+                        p.bump();
+                    }
+                }
+                TokenKind::LBrace => {
+                    if p.skip_balanced(TokenKind::LBrace, TokenKind::RBrace).is_err() { break; }
+                }
+                _ => { p.bump(); }
+            }
+        }
+        let _ = p.eat_keyword("END");
+    }
+    PreScanResult { classes, constants, const_names_by_module }
+}
+
+pub fn parse_specs_with_context(
+    input: &str,
+    ext_classes: &[InfoObjectClass],
+    ext_constants: &[(String, i128)],
+) -> Result<Vec<Spec>, ParseError> {
+    let tokens = Lexer::new(input).tokenize()?;
+    let pre = prescan_tokens(&tokens);
+    let mut merged_classes = ext_classes.to_vec();
+    merged_classes.extend(pre.classes);
+    let mut merged_consts = ext_constants.to_vec();
+    merged_consts.extend(pre.constants);
+    let mut parser = Parser::with_context(tokens, &merged_classes, &merged_consts);
+    let mut specs = Vec::new();
+    while parser.peek().kind != TokenKind::Eof {
+        specs.push(parser.parse_spec_inner()?);
+    }
+    if specs.is_empty() {
+        return Err(parser.err("empty ASN.1 input"));
+    }
+    Ok(specs)
+}
+
+pub fn parse_specs(input: &str) -> Result<Vec<Spec>, ParseError> {
+    parse_specs_with_context(input, &[], &[])
+}
+
 pub fn parse_spec(input: &str) -> Result<Spec, ParseError> {
-    Parser::new(Lexer::new(input).tokenize()?).parse_spec_inner()
+    let mut specs = parse_specs(input)?;
+    Ok(specs.remove(0))
 }
 
 pub fn parse_module(input: &str) -> Result<Module, ParseError> {
     parse_spec(input).map(|s| s.module)
+}
+
+fn collect_type_refs(ty: &TypeExpr, types: &mut HashSet<String>, classes: &mut HashSet<String>, obj_sets: &mut HashSet<String>) {
+    match ty {
+        TypeExpr::Reference(r) => { types.insert(r.clone()); }
+        TypeExpr::Sequence { fields, extensions, .. }
+        | TypeExpr::Set { fields, extensions, .. }
+        | TypeExpr::Choice { alternatives: fields, extensions, .. } => {
+            for f in fields { collect_type_refs(&f.ty, types, classes, obj_sets); }
+            for e in extensions {
+                match e {
+                    ExtItem::Single(f) => collect_type_refs(&f.ty, types, classes, obj_sets),
+                    ExtItem::Group(gf) => for f in gf { collect_type_refs(&f.ty, types, classes, obj_sets); },
+                }
+            }
+        }
+        TypeExpr::SequenceOf { element, .. } | TypeExpr::SetOf { element, .. } => {
+            collect_type_refs(element, types, classes, obj_sets);
+        }
+        TypeExpr::Containing { inner, .. } => {
+            collect_type_refs(inner, types, classes, obj_sets);
+        }
+        TypeExpr::OpenType { class_name, object_set, .. } => {
+            classes.insert(class_name.clone());
+            if let Some(os) = object_set { obj_sets.insert(os.clone()); }
+        }
+        _ => {}
+    }
+}
+
+fn module_exports_symbol(spec: &Spec, const_names: &[String], sym: &str) -> bool {
+    spec.module.assignments.iter().any(|a| a.name == sym)
+        || spec.classes.iter().any(|c| c.name == sym)
+        || spec.objects.iter().any(|o| o.name == sym)
+        || spec.object_sets.iter().any(|os| os.name == sym)
+        || const_names.iter().any(|c| c == sym)
+}
+
+fn resolve_loaded_sources(
+    explicit_sources: Vec<(String, String)>,
+    candidate_files: &HashMap<String, (String, String)>,
+    root_module: Option<&str>,
+) -> Result<Spec, ResolveError> {
+    let mut loaded_sources: Vec<(String, String)> = Vec::new();
+    let mut loaded_labels: HashSet<String> = HashSet::new();
+    let mut known_modules: HashSet<String> = HashSet::new();
+    let mut all_tokens: Vec<(String, Vec<Token>)> = Vec::new();
+    let mut queue: Vec<String> = Vec::new();
+    let mut first_module: Option<String> = None;
+
+    for (label, content) in explicit_sources {
+        let tokens = Lexer::new(&content).tokenize().map_err(|e| ResolveError { message: format!("{label}: {e}") })?;
+        let headers = extract_module_headers(&tokens);
+        for (mname, imports) in headers {
+            if first_module.is_none() { first_module = Some(mname.clone()); }
+            known_modules.insert(mname);
+            for ig in imports { queue.push(ig.from_module); }
+        }
+        loaded_labels.insert(label.clone());
+        all_tokens.push((label.clone(), tokens));
+        loaded_sources.push((label, content));
+    }
+
+    while let Some(needed) = queue.pop() {
+        if known_modules.contains(&needed) { continue; }
+        if let Some((label, content)) = candidate_files.get(&needed) {
+            if loaded_labels.contains(label) { continue; }
+            let tokens = Lexer::new(content).tokenize().map_err(|e| ResolveError { message: format!("{label}: {e}") })?;
+            let headers = extract_module_headers(&tokens);
+            for (mname, imports) in headers {
+                known_modules.insert(mname);
+                for ig in imports { queue.push(ig.from_module); }
+            }
+            loaded_labels.insert(label.clone());
+            all_tokens.push((label.clone(), tokens));
+            loaded_sources.push((label.clone(), content.clone()));
+        }
+    }
+
+    let mut all_classes: Vec<InfoObjectClass> = Vec::new();
+    let mut all_consts: Vec<(String, i128)> = Vec::new();
+    let mut const_names_by_mod: HashMap<String, Vec<String>> = HashMap::new();
+    for (_, tokens) in &all_tokens {
+        let pre = prescan_tokens(tokens);
+        all_classes.extend(pre.classes);
+        all_consts.extend(pre.constants);
+        for (m, cs) in pre.const_names_by_module {
+            const_names_by_mod.entry(m).or_default().extend(cs);
+        }
+    }
+
+    let mut modules_map: HashMap<String, Spec> = HashMap::new();
+    let mut module_order: Vec<String> = Vec::new();
+    for (label, content) in &loaded_sources {
+        let specs = parse_specs_with_context(content, &all_classes, &all_consts)
+            .map_err(|e| ResolveError { message: format!("{label}: {e}") })?;
+        for spec in specs {
+            let mname = spec.module.name.clone();
+            if modules_map.contains_key(&mname) {
+                return Err(ResolveError { message: format!("duplicate module `{mname}` in {label}") });
+            }
+            module_order.push(mname.clone());
+            modules_map.insert(mname, spec);
+        }
+    }
+
+    let root_name = match root_module {
+        Some(rn) => {
+            if !modules_map.contains_key(rn) {
+                return Err(ResolveError { message: format!("root module `{rn}` not found") });
+            }
+            rn.to_owned()
+        }
+        None => first_module.ok_or_else(|| ResolveError { message: "no ASN.1 modules found".to_owned() })?,
+    };
+
+    // Validate IMPORTS transitively from root_name.
+    let mut visited_mods: HashSet<String> = HashSet::new();
+    let mut mod_queue: Vec<String> = vec![root_name.clone()];
+    let mut dep_order: Vec<String> = Vec::new();
+    while let Some(mname) = mod_queue.pop() {
+        if !visited_mods.insert(mname.clone()) { continue; }
+        let spec = modules_map.get(&mname).ok_or_else(|| ResolveError { message: format!("module `{mname}` not found") })?;
+        for ig in &spec.module.imports {
+            let Some(src_spec) = modules_map.get(&ig.from_module) else {
+                return Err(ResolveError {
+                    message: format!("module `{mname}` imports from unknown module `{}`", ig.from_module),
+                });
+            };
+            let cnames = const_names_by_mod.get(&ig.from_module).map(Vec::as_slice).unwrap_or(&[]);
+            for sym in &ig.symbols {
+                if !module_exports_symbol(src_spec, cnames, sym) {
+                    return Err(ResolveError {
+                        message: format!("module `{mname}` imports unknown symbol `{sym}` from `{}`", ig.from_module),
+                    });
+                }
+            }
+            mod_queue.push(ig.from_module.clone());
+        }
+        dep_order.push(mname);
+    }
+
+    // Global lookup across reachable modules for transitive closure of symbols.
+    let mut assign_lookup: HashMap<String, Assignment> = HashMap::new();
+    let mut class_lookup: HashMap<String, InfoObjectClass> = HashMap::new();
+    let mut obj_lookup: HashMap<String, InfoObject> = HashMap::new();
+    let mut os_lookup: HashMap<String, InfoObjectSet> = HashMap::new();
+    for mname in &dep_order {
+        let s = &modules_map[mname];
+        for a in &s.module.assignments { assign_lookup.entry(a.name.clone()).or_insert_with(|| a.clone()); }
+        for c in &s.classes { class_lookup.entry(c.name.clone()).or_insert_with(|| c.clone()); }
+        for o in &s.objects { obj_lookup.entry(o.name.clone()).or_insert_with(|| o.clone()); }
+        for os in &s.object_sets { os_lookup.entry(os.name.clone()).or_insert_with(|| os.clone()); }
+    }
+
+    let root_spec = modules_map[&root_name].clone();
+    let mut need_types: HashSet<String> = HashSet::new();
+    let mut need_classes: HashSet<String> = HashSet::new();
+    let mut need_objs: HashSet<String> = HashSet::new();
+    let mut need_os: HashSet<String> = HashSet::new();
+    for a in &root_spec.module.assignments { need_types.insert(a.name.clone()); }
+    for c in &root_spec.classes { need_classes.insert(c.name.clone()); }
+    for o in &root_spec.objects { need_objs.insert(o.name.clone()); }
+    for os in &root_spec.object_sets { need_os.insert(os.name.clone()); }
+    for ig in &root_spec.module.imports {
+        for sym in &ig.symbols {
+            if assign_lookup.contains_key(sym) { need_types.insert(sym.clone()); }
+            if class_lookup.contains_key(sym) { need_classes.insert(sym.clone()); }
+            if obj_lookup.contains_key(sym) { need_objs.insert(sym.clone()); }
+            if os_lookup.contains_key(sym) { need_os.insert(sym.clone()); }
+        }
+    }
+
+    let (mut seen_t, mut seen_c, mut seen_o, mut seen_os) = (HashSet::new(), HashSet::new(), HashSet::new(), HashSet::new());
+    loop {
+        let mut changed = false;
+        let cur_t: Vec<String> = need_types.iter().filter(|n| !seen_t.contains(*n)).cloned().collect();
+        for name in cur_t {
+            seen_t.insert(name.clone());
+            changed = true;
+            if let Some(a) = assign_lookup.get(&name) {
+                collect_type_refs(&a.ty, &mut need_types, &mut need_classes, &mut need_os);
+            }
+        }
+        let cur_c: Vec<String> = need_classes.iter().filter(|n| !seen_c.contains(*n)).cloned().collect();
+        for name in cur_c {
+            seen_c.insert(name.clone());
+            changed = true;
+            if let Some(c) = class_lookup.get(&name) {
+                for f in &c.fields {
+                    if let Some(ty) = &f.ty { collect_type_refs(ty, &mut need_types, &mut need_classes, &mut need_os); }
+                }
+            }
+        }
+        let cur_os: Vec<String> = need_os.iter().filter(|n| !seen_os.contains(*n)).cloned().collect();
+        for name in cur_os {
+            seen_os.insert(name.clone());
+            changed = true;
+            if let Some(os) = os_lookup.get(&name) {
+                need_classes.insert(os.class_name.clone());
+                for entry in &os.entries {
+                    match entry {
+                        ObjectSetEntry::Ref(r) => { need_objs.insert(r.clone()); }
+                        ObjectSetEntry::Inline(vs) => {
+                            for (_, v) in vs {
+                                if let ObjectFieldVal::Type(ty) = v {
+                                    collect_type_refs(ty, &mut need_types, &mut need_classes, &mut need_os);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let cur_o: Vec<String> = need_objs.iter().filter(|n| !seen_o.contains(*n)).cloned().collect();
+        for name in cur_o {
+            seen_o.insert(name.clone());
+            changed = true;
+            if let Some(o) = obj_lookup.get(&name) {
+                need_classes.insert(o.class_name.clone());
+                for (_, v) in &o.values {
+                    if let ObjectFieldVal::Type(ty) = v {
+                        collect_type_refs(ty, &mut need_types, &mut need_classes, &mut need_os);
+                    }
+                }
+            }
+        }
+        if !changed { break; }
+    }
+
+    // Preserve deterministic order: imported dependencies first, then root module.
+    let mut ordered_mods: Vec<String> = module_order.into_iter().filter(|m| m != &root_name && visited_mods.contains(m)).collect();
+    ordered_mods.push(root_name.clone());
+    let mut assignments = Vec::new();
+    let mut classes = Vec::new();
+    let mut objects = Vec::new();
+    let mut object_sets = Vec::new();
+    let (mut added_a, mut added_c, mut added_o, mut added_os) = (HashSet::new(), HashSet::new(), HashSet::new(), HashSet::new());
+    for mname in &ordered_mods {
+        let s = &modules_map[mname];
+        for a in &s.module.assignments {
+            if need_types.contains(&a.name) && added_a.insert(a.name.clone()) {
+                assignments.push(a.clone());
+            }
+        }
+        for c in &s.classes {
+            if need_classes.contains(&c.name) && added_c.insert(c.name.clone()) {
+                classes.push(c.clone());
+            }
+        }
+        for o in &s.objects {
+            if need_objs.contains(&o.name) && added_o.insert(o.name.clone()) {
+                objects.push(o.clone());
+            }
+        }
+        for os in &s.object_sets {
+            if need_os.contains(&os.name) && added_os.insert(os.name.clone()) {
+                object_sets.push(os.clone());
+            }
+        }
+    }
+
+    Ok(Spec {
+        module: Module {
+            name: root_spec.module.name,
+            tagging: root_spec.module.tagging,
+            extensibility_implied: root_spec.module.extensibility_implied,
+            imports: Vec::new(),
+            assignments,
+        },
+        classes,
+        objects,
+        object_sets,
+    })
+}
+
+pub fn resolve_sources(sources: &[(&str, &str)], root_module: Option<&str>) -> Result<Spec, ResolveError> {
+    let owned: Vec<(String, String)> = sources.iter().map(|(l, c)| ((*l).to_owned(), (*c).to_owned())).collect();
+    resolve_loaded_sources(owned, &HashMap::new(), root_module)
+}
+
+fn scan_include_dirs(include_dirs: &[PathBuf]) -> HashMap<String, (String, String)> {
+    let mut map = HashMap::new();
+    for dir in include_dirs {
+        let Ok(rd) = fs::read_dir(dir) else { continue; };
+        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| {
+            p.extension().and_then(|e| e.to_str()).is_some_and(|e| e == "asn" || e == "asn1")
+        }).collect();
+        entries.sort();
+        for path in entries {
+            let Ok(content) = fs::read_to_string(&path) else { continue; };
+            let Ok(tokens) = Lexer::new(&content).tokenize() else { continue; };
+            let label = path.display().to_string();
+            for (mname, _) in extract_module_headers(&tokens) {
+                map.entry(mname).or_insert_with(|| (label.clone(), content.clone()));
+            }
+        }
+    }
+    map
+}
+
+pub fn resolve_files(paths: &[PathBuf], include_dirs: &[PathBuf], root_module: Option<&str>) -> Result<Spec, ResolveError> {
+    if paths.is_empty() {
+        return Err(ResolveError { message: "no input ASN.1 files specified".to_owned() });
+    }
+    let mut explicit = Vec::new();
+    for p in paths {
+        let content = fs::read_to_string(p).map_err(|e| ResolveError { message: format!("failed to read {}: {e}", p.display()) })?;
+        explicit.push((p.display().to_string(), content));
+    }
+    let candidates = if include_dirs.is_empty() { HashMap::new() } else { scan_include_dirs(include_dirs) };
+    resolve_loaded_sources(explicit, &candidates, root_module)
+}
+
+pub fn is_asn1_file(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| e == "asn" || e == "asn1")
 }
 
 #[cfg(test)]
@@ -828,5 +1399,68 @@ mod tests {
             }
             other => panic!("expected Sequence, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn resolves_multifile_imports_reverse_order_with_class_and_comments() {
+        let main_src = r#"
+            /* outer /* nested */ block comment */
+            Main-Mod { itu-t (0) identified-organization (4) 1 2 }
+            DEFINITIONS AUTOMATIC TAGS EXTENSIBILITY IMPLIED ::=
+            BEGIN
+            EXPORTS ALL;
+            IMPORTS
+                CommonId, maxItems, EXT-IE
+                FROM Common-Mod { itu-t (0) identified-organization (4) 1 1 };
+            ie-One EXT-IE ::= { ID 1 TYPE CommonId }
+            Items ::= EXT-IE ::= { ie-One }
+            END
+        "#;
+        let main_fixed = main_src.replace("Items ::= EXT-IE ::=", "Items EXT-IE ::=");
+        let common_src = r#"
+            Common-Mod { itu-t (0) identified-organization (4) 1 1 }
+            DEFINITIONS AUTOMATIC TAGS ::=
+            BEGIN
+            maxItems INTEGER ::= 8
+            CommonId ::= INTEGER (0..maxItems)
+            EXT-IE ::= CLASS {
+                &id INTEGER (0..255) UNIQUE,
+                &Type
+            } WITH SYNTAX {
+                ID &id
+                TYPE &Type
+            }
+            UnusedType ::= BOOLEAN
+            END
+        "#;
+        let spec = resolve_sources(&[("main.asn", &main_fixed), ("common.asn", common_src)], Some("Main-Mod"))
+            .expect("resolve failed");
+        assert_eq!(spec.module.name, "Main-Mod");
+        assert!(spec.module.assignments.iter().any(|a| a.name == "CommonId"));
+        assert!(!spec.module.assignments.iter().any(|a| a.name == "UnusedType"));
+        assert_eq!(spec.classes.len(), 1);
+        assert_eq!(spec.objects.len(), 1);
+        assert_eq!(spec.object_sets.len(), 1);
+    }
+
+    #[test]
+    fn rejects_missing_import_symbol_and_module() {
+        let m1 = "A DEFINITIONS AUTOMATIC TAGS ::= BEGIN IMPORTS Missing FROM B; END";
+        let b1 = "B DEFINITIONS AUTOMATIC TAGS ::= BEGIN Ok ::= BOOLEAN END";
+        assert!(resolve_sources(&[("a.asn", m1), ("b.asn", b1)], Some("A")).is_err());
+        let m2 = "A DEFINITIONS AUTOMATIC TAGS ::= BEGIN IMPORTS X FROM NoSuchMod; END";
+        assert!(resolve_sources(&[("a.asn", m2)], Some("A")).is_err());
+    }
+
+    #[test]
+    fn parses_multiple_modules_in_one_file() {
+        let src = r#"
+            ModA DEFINITIONS AUTOMATIC TAGS ::= BEGIN A ::= BOOLEAN END
+            ModB DEFINITIONS AUTOMATIC TAGS ::= BEGIN IMPORTS A FROM ModA; B ::= SEQUENCE { a A } END
+        "#;
+        let specs = parse_specs(src).expect("parse_specs failed");
+        assert_eq!(specs.len(), 2);
+        let merged = resolve_sources(&[("all.asn", src)], Some("ModB")).expect("resolve failed");
+        assert_eq!(merged.module.assignments.len(), 2);
     }
 }
