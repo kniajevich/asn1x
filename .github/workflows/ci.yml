@@ -39,3 +39,5 @@ jobs:
         run: python3 scripts/diff_test_bundle8.py
       - name: Run bundle9 test (fragmentation, NumericString, FROM, SET/SET OF)
         run: python3 scripts/diff_test_bundle9.py
+      - name: Run bundle10 test (CLASS, ObjectSet, OpenType, CONTAINING)
+        run: python3 scripts/diff_test_bundle10.py
