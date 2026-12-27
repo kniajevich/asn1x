@@ -1,4 +1,4 @@
-//! Core ITU-T X.680 abstract syntax tree for `asn1x`.
+//! Core ITU-T X.680 / X.681 / X.682 abstract syntax tree for `asn1x`.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaggingMode {
@@ -55,6 +55,70 @@ pub struct Field {
 pub enum ExtItem {
     Single(Field),
     Group(Vec<Field>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyntaxToken {
+    Literal(String),
+    Field(String),
+    Optional(Vec<SyntaxToken>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassField {
+    /// Field name without leading `&`, e.g. `"id"` or `"Value"`.
+    pub name: String,
+    /// `Some(ty)` for a fixed-type value field; `None` for an open-type field.
+    pub ty: Option<TypeExpr>,
+    pub unique: bool,
+    pub optional: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InfoObjectClass {
+    pub name: String,
+    pub fields: Vec<ClassField>,
+    pub syntax: Vec<SyntaxToken>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ObjectFieldVal {
+    Int(i128),
+    Bool(bool),
+    Ident(String),
+    Str(String),
+    Type(TypeExpr),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InfoObject {
+    pub name: String,
+    pub class_name: String,
+    /// Pairs of `(field_name_without_amp, value)`.
+    pub values: Vec<(String, ObjectFieldVal)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ObjectSetEntry {
+    Ref(String),
+    Inline(Vec<(String, ObjectFieldVal)>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InfoObjectSet {
+    pub name: String,
+    pub class_name: String,
+    pub entries: Vec<ObjectSetEntry>,
+    pub extensible: bool,
+}
+
+/// Full parsed ASN.1 specification including X.681 information object definitions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Spec {
+    pub module: Module,
+    pub classes: Vec<InfoObjectClass>,
+    pub objects: Vec<InfoObject>,
+    pub object_sets: Vec<InfoObjectSet>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,6 +181,19 @@ pub enum TypeExpr {
     SetOf {
         size: Option<IntRange>,
         element: Box<TypeExpr>,
+    },
+    OpenType {
+        class_name: String,
+        /// Field name without leading `&`, e.g. `"id"` or `"Value"`.
+        field_name: String,
+        object_set: Option<String>,
+        /// Relational constraint field name without leading `@`, e.g. `"id"`.
+        at_field: Option<String>,
+    },
+    Containing {
+        is_bit_string: bool,
+        size: Option<IntRange>,
+        inner: Box<TypeExpr>,
     },
     Reference(String),
 }
