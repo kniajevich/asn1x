@@ -1,6 +1,6 @@
 use asn1_codec_core::{BitReader, BitWriter, EncodingRule};
-use asn1_codegen::{generate_c99_header, generate_c99_oer_header, generate_rust_oer, generate_rust_types};
-use asn1_parser::parse_module;
+use asn1_codegen::generate_rust_types_spec;
+use asn1_parser::parse_spec;
 use std::{env, fs, process};
 
 fn run_selftest() {
@@ -25,12 +25,12 @@ fn run_selftest() {
     println!("selftest: OK");
 }
 
-fn read_and_parse(path: &str) -> asn1_ast::Module {
+fn read_and_parse(path: &str) -> asn1_ast::Spec {
     let src = fs::read_to_string(path).unwrap_or_else(|e| {
         eprintln!("failed to read {path}: {e}");
         process::exit(1);
     });
-    parse_module(&src).unwrap_or_else(|e| {
+    parse_spec(&src).unwrap_or_else(|e| {
         eprintln!("parse error: {e}");
         process::exit(1);
     })
@@ -47,14 +47,24 @@ fn main() {
     match args.get(1).map(String::as_str) {
         Some("selftest") => run_selftest(),
         Some("parse") => {
-            let m = read_and_parse(need_path());
-            println!("module {} ({} assignments)", m.name, m.assignments.len());
-            for a in &m.assignments { println!("  - {}", a.name); }
+            let s = read_and_parse(need_path());
+            println!(
+                "module {} ({} assignments, {} classes, {} objects, {} object sets)",
+                s.module.name,
+                s.module.assignments.len(),
+                s.classes.len(),
+                s.objects.len(),
+                s.object_sets.len(),
+            );
+            for a in &s.module.assignments { println!("  - {}", a.name); }
+            for c in &s.classes { println!("  - [CLASS] {}", c.name); }
+            for o in &s.objects { println!("  - [OBJECT] {} : {}", o.name, o.class_name); }
+            for os in &s.object_sets { println!("  - [OBJECT SET] {} : {}", os.name, os.class_name); }
         }
-        Some("gen") => print!("{}", generate_rust_types(&read_and_parse(need_path()))),
-        Some("gen-c") => print!("{}", generate_c99_header(&read_and_parse(need_path()))),
-        Some("gen-oer") => print!("{}", generate_rust_oer(&read_and_parse(need_path()))),
-        Some("gen-c-oer") => print!("{}", generate_c99_oer_header(&read_and_parse(need_path()))),
+        Some("gen") => print!("{}", generate_rust_types_spec(&read_and_parse(need_path()))),
+        Some("gen-c") => print!("{}", asn1_codegen::c99::generate_c99_header_spec(&read_and_parse(need_path()))),
+        Some("gen-oer") => print!("{}", asn1_codegen::oer::generate_rust_oer_spec(&read_and_parse(need_path()))),
+        Some("gen-c-oer") => print!("{}", asn1_codegen::c99_oer::generate_c99_oer_header_spec(&read_and_parse(need_path()))),
         _ => {
             eprintln!("asn1x commands:\n  asn1x selftest\n  asn1x parse <file.asn>\n  asn1x gen <file.asn>\n  asn1x gen-c <file.asn>\n  asn1x gen-oer <file.asn>\n  asn1x gen-c-oer <file.asn>");
             process::exit(2);

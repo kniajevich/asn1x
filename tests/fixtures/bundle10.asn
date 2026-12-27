@@ -1,0 +1,34 @@
+Bundle10Demo DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+
+MY-IE ::= CLASS {
+    &id INTEGER (0..255) UNIQUE,
+    &Value
+} WITH SYNTAX {
+    ID &id
+    TYPE &Value
+}
+
+ie-Count MY-IE ::= { ID 1 TYPE INTEGER (0..255) }
+
+MyIEs MY-IE ::= {
+    ie-Count |
+    { ID 2 TYPE BOOLEAN } |
+    { ID 3 TYPE VisibleString (SIZE (1..16)) } |
+    { &id 4, &Value NULL },
+    ...
+}
+
+ProtocolIE ::= SEQUENCE {
+    id MY-IE.&id ({MyIEs}),
+    value MY-IE.&Value ({MyIEs}{@id})
+}
+
+InnerMsg ::= SEQUENCE {
+    flag BOOLEAN,
+    code INTEGER (0..127)
+}
+
+WrapOct ::= OCTET STRING (CONTAINING InnerMsg)
+WrapBit ::= BIT STRING (CONTAINING InnerMsg)
+
+END
