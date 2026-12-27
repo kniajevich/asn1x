@@ -517,12 +517,12 @@ fn emit_c_oer_seq_funcs(out: &mut String, prefix: &str, fields: &[Field], extens
             let _ = writeln!(out, "            switch (i) {{");
             for (i, e) in extensions.iter().enumerate() {
                 let fnm = match e { ExtItem::Single(f) => to_snake_case(&f.name), ExtItem::Group(_) => format!("ext_{i}") };
-                let _ = writeln!(out, "                case {i}U: {{ uint8_t ob[512]; if (olen > sizeof(ob)) return ASN1X_OER_ERR_BUF_TOO_SMALL; err = asn1x_oer_read_bytes(r, ob, olen); if (err != ASN1X_OER_OK) return err; asn1x_oer_reader_t er; asn1x_or_init(&er, ob, olen); {{ asn1x_oer_reader_t *r = &er;");
+                let _ = writeln!(out, "                case {i}U: {{\n                    uint8_t ob[512];\n                    if (olen > sizeof(ob)) return ASN1X_OER_ERR_BUF_TOO_SMALL;\n                    err = asn1x_oer_read_bytes(r, ob, olen);\n                    if (err != ASN1X_OER_OK) return err;\n                    asn1x_oer_reader_t er; asn1x_or_init(&er, ob, olen);\n                    {{ asn1x_oer_reader_t *r = &er;");
                 match e {
-                    ExtItem::Single(f) => emit_c_oer_decode(out, "                    ", &f.ty, &format!("&v->{fnm}"), spec, rctx),
-                    ExtItem::Group(_) => { if rctx.use_arena { let _ = writeln!(out, "                    err = {prefix}_ext{i}_oer_decode_a(&v->ext_{i}, r, arena); if (err != ASN1X_OER_OK) return err;"); } else { let _ = writeln!(out, "                    err = {prefix}_ext{i}_oer_decode(&v->ext_{i}, r); if (err != ASN1X_OER_OK) return err;"); } }
+                    ExtItem::Single(f) => emit_c_oer_decode(out, "                        ", &f.ty, &format!("&v->{fnm}"), spec, rctx),
+                    ExtItem::Group(_) => { if rctx.use_arena { let _ = writeln!(out, "                        err = {prefix}_ext{i}_oer_decode_a(&v->ext_{i}, r, arena); if (err != ASN1X_OER_OK) return err;"); } else { let _ = writeln!(out, "                        err = {prefix}_ext{i}_oer_decode(&v->ext_{i}, r); if (err != ASN1X_OER_OK) return err;"); } }
                 }
-                let _ = writeln!(out, "                }} v->has_{fnm} = true; break; }}");
+                let _ = writeln!(out, "                    }}\n                    v->has_{fnm} = true;\n                    break;\n                }}");
             }
             let _ = writeln!(out, "                default: r->pos += olen; break;\n            }}");
         }
@@ -594,7 +594,7 @@ fn emit_c_oer_assign_funcs(out: &mut String, assign: &Assignment, spec: &Spec, r
                 else {
                     let _ = writeln!(out, "            uint8_t eb[512]; asn1x_oer_writer_t ew; asn1x_ow_init(&ew, eb, sizeof(eb)); asn1x_oer_writer_t *ow = w; {{ asn1x_oer_writer_t *w = &ew;");
                     emit_c_oer_encode(out, "                ", &alt.ty, &format!("&v->u.{}", to_snake_case(&alt.name)), spec, rctx);
-                    let _ = writeln!(out, "            }} err = asn1x_oer_write_length(ow, ew.pos); if (err != ASN1X_OER_OK) return err; return asn1x_oer_write_bytes(ow, eb, ew.pos); }}");
+                    let _ = writeln!(out, "            }}\n            err = asn1x_oer_write_length(ow, ew.pos); if (err != ASN1X_OER_OK) return err;\n            return asn1x_oer_write_bytes(ow, eb, ew.pos);\n        }}");
                 }
             }
             let _ = writeln!(out, "        default: return ASN1X_OER_ERR_INVALID_TAG;\n    }}\n}}\n");
@@ -609,15 +609,20 @@ fn emit_c_oer_assign_funcs(out: &mut String, assign: &Assignment, spec: &Spec, r
             }
             for (ext_idx, alt) in ext_alts.iter().enumerate() {
                 let tag = alternatives.len() + ext_idx;
-                let _ = writeln!(out, "        case {tag}U: {{ size_t olen = 0U; err = asn1x_oer_read_length(r, &olen); if (err != ASN1X_OER_OK) return err;");
-                if matches!(alt.ty, TypeExpr::Null) { let _ = writeln!(out, "            if (olen > r->len - r->pos) return ASN1X_OER_ERR_EOF; r->pos += olen; v->tag = {prefix}_OER_{}; return ASN1X_OER_OK; }}", to_upper_snake(&alt.name)); }
-                else {
-                    let _ = writeln!(out, "            uint8_t ob[512]; if (olen > sizeof(ob)) return ASN1X_OER_ERR_BUF_TOO_SMALL; err = asn1x_oer_read_bytes(r, ob, olen); if (err != ASN1X_OER_OK) return err; asn1x_oer_reader_t er; asn1x_or_init(&er, ob, olen); {{ asn1x_oer_reader_t *r = &er;");
+                let _ = writeln!(out, "        case {tag}U: {{\n            size_t olen = 0U; err = asn1x_oer_read_length(r, &olen); if (err != ASN1X_OER_OK) return err;");
+                if matches!(alt.ty, TypeExpr::Null) {
+                    let _ = writeln!(out, "            if (olen > r->len - r->pos) return ASN1X_OER_ERR_EOF;\n            r->pos += olen;\n            v->tag = {prefix}_OER_{};\n            return ASN1X_OER_OK;\n        }}", to_upper_snake(&alt.name));
+                } else {
+                    let _ = writeln!(out, "            uint8_t ob[512];\n            if (olen > sizeof(ob)) return ASN1X_OER_ERR_BUF_TOO_SMALL;\n            err = asn1x_oer_read_bytes(r, ob, olen);\n            if (err != ASN1X_OER_OK) return err;\n            asn1x_oer_reader_t er; asn1x_or_init(&er, ob, olen);\n            {{ asn1x_oer_reader_t *r = &er;");
                     emit_c_oer_decode(out, "                ", &alt.ty, &format!("&v->u.{}", to_snake_case(&alt.name)), spec, rctx);
-                    let _ = writeln!(out, "            }} v->tag = {prefix}_OER_{}; return ASN1X_OER_OK; }}", to_upper_snake(&alt.name));
+                    let _ = writeln!(out, "            }}\n            v->tag = {prefix}_OER_{};\n            return ASN1X_OER_OK;\n        }}", to_upper_snake(&alt.name));
                 }
             }
-            if *extensible { let _ = writeln!(out, "        default: {{ size_t olen = 0U; err = asn1x_oer_read_length(r, &olen); if (err != ASN1X_OER_OK) return err; if (olen > r->len - r->pos) return ASN1X_OER_ERR_EOF; r->pos += olen; v->tag = {prefix}_OER_UNKNOWN_EXT; v->ext_tag = tag; return ASN1X_OER_OK; }}\n    }}\n}}\n"); } else { let _ = writeln!(out, "        default: return ASN1X_OER_ERR_INVALID_TAG;\n    }}\n}}\n"); }
+            if *extensible {
+                let _ = writeln!(out, "        default: {{\n            size_t olen = 0U; err = asn1x_oer_read_length(r, &olen);\n            if (err != ASN1X_OER_OK) return err;\n            if (olen > r->len - r->pos) return ASN1X_OER_ERR_EOF;\n            r->pos += olen;\n            v->tag = {prefix}_OER_UNKNOWN_EXT;\n            v->ext_tag = tag;\n            return ASN1X_OER_OK;\n        }}\n    }}\n}}\n");
+            } else {
+                let _ = writeln!(out, "        default: return ASN1X_OER_ERR_INVALID_TAG;\n    }}\n}}\n");
+            }
             if rctx.use_arena { emit_c_oer_depth_decode_wrapper(out, &prefix, &ty_name, rctx.arena_type); }
         }
         TypeExpr::Enumerated { items, extensible } => {
