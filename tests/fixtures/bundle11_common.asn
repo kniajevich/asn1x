@@ -1,0 +1,26 @@
+/* Common definitions module for asn1x Bundle 11 */
+Bundle11-Common { iso (1) org (3) dod (6) 1 }
+DEFINITIONS AUTOMATIC TAGS ::=
+BEGIN
+
+EXPORTS Status, maxChildren, COMMON-IE;
+
+maxChildren INTEGER ::= 4
+
+Status ::= ENUMERATED {
+    ok(0),
+    warn(1),
+    fail(2)
+}
+
+COMMON-IE ::= CLASS {
+    &id INTEGER (0..255) UNIQUE,
+    &Type
+} WITH SYNTAX {
+    ID &id
+    TYPE &Type
+}
+
+UnusedCommon ::= BOOLEAN
+
+END

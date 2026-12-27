@@ -1,0 +1,52 @@
+/* Main module /* nested comment */ for asn1x Bundle 11 */
+Bundle11-Main { iso (1) org (3) dod (6) 2 }
+DEFINITIONS AUTOMATIC TAGS ::=
+BEGIN
+
+EXPORTS ALL;
+
+IMPORTS
+    Status, maxChildren, COMMON-IE
+    FROM Bundle11-Common { iso (1) org (3) dod (6) 1 };
+
+Node ::= SEQUENCE {
+    value INTEGER (0..255),
+    status Status,
+    next Node OPTIONAL
+}
+
+Expr ::= CHOICE {
+    lit INTEGER (0..1000),
+    neg Expr
+}
+
+TreeNode ::= SEQUENCE {
+    label IA5String (SIZE (1..16)),
+    children SEQUENCE (SIZE (0..maxChildren)) OF TreeNode
+}
+
+Alpha ::= SEQUENCE {
+    id INTEGER (0..15),
+    beta Beta OPTIONAL
+}
+
+Beta ::= SEQUENCE {
+    flag BOOLEAN,
+    alpha Alpha OPTIONAL
+}
+
+ie-Node COMMON-IE ::= { ID 1 TYPE Node }
+ie-Status COMMON-IE ::= { ID 2 TYPE Status }
+
+MainIEs COMMON-IE ::= {
+    ie-Node |
+    ie-Status,
+    ...
+}
+
+Envelope ::= SEQUENCE {
+    id COMMON-IE.&id ({MainIEs}),
+    body COMMON-IE.&Type ({MainIEs}{@id})
+}
+
+END
