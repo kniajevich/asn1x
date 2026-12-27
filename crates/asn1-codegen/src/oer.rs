@@ -430,8 +430,8 @@ fn emit_oer_open_type_enum(
             let _ = writeln!(out, "            {pat} => {{ let mut _or = OerReader::new(&_ob); let r = &mut _or; Ok(Self::{}({})) }}", e.variant, emit_oer_decode_expr(&e.ty, spec));
         }
     }
-    let _ = writeln!(out, "            _ => Ok(Self::Unknown(_ob)),");
-    let _ = writeln!(out, "        }}\n    }}\n}}\n");
+    let _ = writeln!(out, "            _ => Ok(Self::Unknown(_ob)),
+        }}\n    }}\n}}\n");
 }
 
 struct OpenFieldMeta {
@@ -828,7 +828,7 @@ mod tests {
             }],
         };
         let code = generate_rust_oer_spec(&spec);
-        assert!(code.contains("pub enum ProtocolIeValue"));
+        assert!(code.contains("pub enum ProtocolIEValue"));
         assert!(code.contains("IeCount(bool)"));
         assert!(code.contains("pub struct Wrap(pub bool);"));
     }
