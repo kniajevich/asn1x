@@ -62,6 +62,16 @@ fn size_constraint_expr(size: &Option<IntRange>) -> String {
     }
 }
 
+fn emit_len_check(var: &str, sc: &IntRange) -> String {
+    if sc.min == 0 {
+        format!("if {var} > {} {{ return Err(CodecError::ValueOutOfRange); }}", sc.max)
+    } else if sc.min == sc.max {
+        format!("if {var} != {} {{ return Err(CodecError::ValueOutOfRange); }}", sc.min)
+    } else {
+        format!("if {var} < {} || {var} > {} {{ return Err(CodecError::ValueOutOfRange); }}", sc.min, sc.max)
+    }
+}
+
 fn rust_byte_slice(alpha: &[u8]) -> String {
     let items: Vec<String> = alpha.iter().map(|b| format!("0x{b:02x}u8")).collect();
     format!("&[{}]", items.join(", "))
@@ -213,8 +223,8 @@ fn emit_decode_expr(ty: &TypeExpr) -> String {
         TypeExpr::OctetString { size } => match size {
             None => "{ let mut _buf = Vec::new(); loop { let (_ch, _more) = r.read_length_fragment(rule)?; let _st = _buf.len(); _buf.resize(_st + _ch, 0u8); r.read_bytes_raw(&mut _buf[_st..])?; if !_more { break; } } _buf }".to_owned(),
             Some(sc) if !sc.extensible && sc.max >= 65_536 => format!(
-                "{{ let mut _buf = Vec::new(); loop {{ let (_ch, _more) = r.read_length_fragment(rule)?; let _st = _buf.len(); _buf.resize(_st + _ch, 0u8); r.read_bytes_raw(&mut _buf[_st..])?; if !_more {{ break; }} }} if _buf.len() < {} || _buf.len() > {} {{ return Err(CodecError::ValueOutOfRange); }} _buf }}",
-                sc.min, sc.max
+                "{{ let mut _buf = Vec::new(); loop {{ let (_ch, _more) = r.read_length_fragment(rule)?; let _st = _buf.len(); _buf.resize(_st + _ch, 0u8); r.read_bytes_raw(&mut _buf[_st..])?; if !_more {{ break; }} }} {} _buf }}",
+                emit_len_check("_buf.len()", sc)
             ),
             Some(sc) if sc.extensible => format!(
                 "{{ if r.read_bit()? {{ let mut _buf = Vec::new(); loop {{ let (_ch, _more) = r.read_length_fragment(rule)?; let _st = _buf.len(); _buf.resize(_st + _ch, 0u8); r.read_bytes_raw(&mut _buf[_st..])?; if !_more {{ break; }} }} _buf }} else {{ let _hdr = r.read_octet_string_header(rule, Some(SizeConstraint {{ min: {}, max: {}, extensible: false }}))?; let mut _buf = vec![0u8; _hdr.len]; r.read_octet_string_body(_hdr, &mut _buf)?; _buf }} }}",
@@ -222,7 +232,18 @@ fn emit_decode_expr(ty: &TypeExpr) -> String {
             ),
             _ => format!("{{ let _hdr = r.read_octet_string_header(rule, {})?; let mut _buf = vec![0u8; _hdr.len]; r.read_octet_string_body(_hdr, &mut _buf)?; _buf }}", size_constraint_expr(size)),
         },
-        TypeExpr::BitString { size, .. } => format!("{{ let _hdr = r.read_bit_string_header(rule, {})?; let mut _buf = vec![0u8; _hdr.byte_len]; r.read_bit_string_body(_hdr, &mut _buf)?; (_buf, _hdr.bit_len) }}", size_constraint_expr(size)),
+        TypeExpr::BitString { size, .. } => match size {
+            None => "{ let mut _buf = Vec::new(); let mut _bl = 0usize; loop { let (_ch, _more) = r.read_length_fragment(rule)?; let _bo = _bl / 8; if _more { let _cb = _ch / 8; _buf.resize(_bo + _cb, 0u8); r.read_bytes_raw(&mut _buf[_bo.._bo + _cb])?; _bl += _ch; } else { let _need = (_ch + 7) / 8; _buf.resize(_bo + _need, 0u8); r.read_bits_slice(&mut _buf[_bo..], _ch)?; _bl += _ch; break; } } (_buf, _bl) }".to_owned(),
+            Some(sc) if !sc.extensible && sc.max >= 65_536 => format!(
+                "{{ let mut _buf = Vec::new(); let mut _bl = 0usize; loop {{ let (_ch, _more) = r.read_length_fragment(rule)?; let _bo = _bl / 8; if _more {{ let _cb = _ch / 8; _buf.resize(_bo + _cb, 0u8); r.read_bytes_raw(&mut _buf[_bo.._bo + _cb])?; _bl += _ch; }} else {{ let _need = (_ch + 7) / 8; _buf.resize(_bo + _need, 0u8); r.read_bits_slice(&mut _buf[_bo..], _ch)?; _bl += _ch; break; }} }} {} (_buf, _bl) }}",
+                emit_len_check("_bl", sc)
+            ),
+            Some(sc) if sc.extensible => format!(
+                "{{ if r.read_bit()? {{ let mut _buf = Vec::new(); let mut _bl = 0usize; loop {{ let (_ch, _more) = r.read_length_fragment(rule)?; let _bo = _bl / 8; if _more {{ let _cb = _ch / 8; _buf.resize(_bo + _cb, 0u8); r.read_bytes_raw(&mut _buf[_bo.._bo + _cb])?; _bl += _ch; }} else {{ let _need = (_ch + 7) / 8; _buf.resize(_bo + _need, 0u8); r.read_bits_slice(&mut _buf[_bo..], _ch)?; _bl += _ch; break; }} }} (_buf, _bl) }} else {{ let _hdr = r.read_bit_string_header(rule, Some(SizeConstraint {{ min: {}, max: {}, extensible: false }}))?; let mut _buf = vec![0u8; _hdr.byte_len]; r.read_bit_string_body(_hdr, &mut _buf)?; (_buf, _hdr.bit_len) }} }}",
+                sc.min, sc.max
+            ),
+            _ => format!("{{ let _hdr = r.read_bit_string_header(rule, {})?; let mut _buf = vec![0u8; _hdr.byte_len]; r.read_bit_string_body(_hdr, &mut _buf)?; (_buf, _hdr.bit_len) }}", size_constraint_expr(size)),
+        },
         TypeExpr::Ia5String { size, from: None } => format!("{{ let _hdr = r.read_ia5_string_header(rule, {})?; let mut _buf = vec![0u8; _hdr.len]; r.read_ia5_string_body(rule, _hdr, &mut _buf)?; String::from_utf8(_buf).map_err(|_| CodecError::NonCanonicalEncoding)? }}", size_constraint_expr(size)),
         TypeExpr::Ia5String { size, from: Some(alpha) } => format!("{{ let mut _buf = vec![0u8; {}]; let _n = r.read_permitted_string_into(rule, {}, {}, &mut _buf)?; _buf.truncate(_n); String::from_utf8(_buf).map_err(|_| CodecError::NonCanonicalEncoding)? }}", string_cap_expr(size), rust_byte_slice(alpha), size_constraint_expr(size)),
         TypeExpr::VisibleString { size, from: None } => format!("{{ let _hdr = r.read_ia5_string_header(rule, {})?; let mut _buf = vec![0u8; _hdr.len]; r.read_ia5_string_body(rule, _hdr, &mut _buf)?; if !({}) {{ return Err(CodecError::NonCanonicalEncoding); }} String::from_utf8(_buf).map_err(|_| CodecError::NonCanonicalEncoding)? }}", size_constraint_expr(size), rust_visible_check("_buf")),
@@ -255,7 +276,7 @@ fn emit_seq_struct(out: &mut String, ty_name: &str, fields: &[Field], extensible
             ExtItem::Group(_) => { let _ = writeln!(out, "    pub ext_{i}: Option<{ty_name}Ext{i}>,"); }
         }
     }
-    let _ = writeln!(out, "}}\nimpl {ty_name} {{");
+    let _ = writeln!(out, "}} \nimpl {ty_name} {{");
     let _ = writeln!(out, "    pub fn encode(&self, w: &mut BitWriter<'_>, rule: EncodingRule) -> Result<(), CodecError> {{");
     if extensible {
         if extensions.is_empty() {
@@ -570,5 +591,21 @@ mod tests {
         assert!(code.contains("0x30u8"));
         assert!(code.contains("pub struct BoxSet"));
         assert!(code.contains("pub struct FlagSet(pub Vec<bool>);"));
+    }
+
+    #[test]
+    fn emits_fragmented_bit_string_decode() {
+        let module = Module {
+            name: "DemoFrag".to_owned(),
+            tagging: TaggingMode::Automatic,
+            extensibility_implied: false,
+            assignments: vec![Assignment {
+                name: "BigBits".to_owned(),
+                ty: TypeExpr::BitString { size: Some(IntRange { min: 0, max: 70_000, extensible: false }), named: Vec::new() },
+            }],
+        };
+        let code = generate_rust_types(&module);
+        assert!(code.contains("read_length_fragment"));
+        assert!(code.contains("if _bl > 70000"));
     }
 }
