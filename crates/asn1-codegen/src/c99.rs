@@ -22,7 +22,7 @@ fn to_snake_case(name: &str) -> String {
     let mut out = String::with_capacity(name.len() + 4);
     for (i, ch) in name.chars().enumerate() {
         if ch == '-' { out.push('_'); }
-        else if ch.is_ascii_uppercase() { if i > 0 { out.push('_'); } out.push(ch.to_ascii_lowercase()); }
+        else if ch.is_ascii_uppercase() { if i > 0 && !out.ends_with('_') { out.push('_'); } out.push(ch.to_ascii_lowercase()); }
         else { out.push(ch); }
     }
     out
