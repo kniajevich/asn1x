@@ -1,7 +1,9 @@
-//! Lexer and recursive-descent parser for ITU-T X.680 ASN.1.
+//! Lexer and recursive-descent parser for ITU-T X.680 / X.681 / X.682 ASN.1.
 
 use asn1_ast::{
-    Assignment, DefaultValue, ExtItem, Field, IntRange, Module, NamedNumber, TaggingMode, TypeExpr,
+    Assignment, ClassField, DefaultValue, ExtItem, Field, InfoObject, InfoObjectClass,
+    InfoObjectSet, IntRange, Module, NamedNumber, ObjectFieldVal, ObjectSetEntry, Spec,
+    SyntaxToken, TaggingMode, TypeExpr,
 };
 use std::fmt;
 
@@ -32,10 +34,15 @@ enum TokenKind {
     RParen,
     LBracket2,
     RBracket2,
+    LBracket,
+    RBracket,
     Comma,
     Semi,
     Pipe,
     Caret,
+    Amp,
+    At,
+    Dot,
     DotDot,
     Ellipsis,
     Eof,
@@ -93,10 +100,14 @@ impl<'a> Lexer<'a> {
                 b')' => { self.bump(); TokenKind::RParen }
                 b'[' if self.peek_at(1) == Some(b'[') => { self.bump(); self.bump(); TokenKind::LBracket2 }
                 b']' if self.peek_at(1) == Some(b']') => { self.bump(); self.bump(); TokenKind::RBracket2 }
+                b'[' => { self.bump(); TokenKind::LBracket }
+                b']' => { self.bump(); TokenKind::RBracket }
                 b',' => { self.bump(); TokenKind::Comma }
                 b';' => { self.bump(); TokenKind::Semi }
                 b'|' => { self.bump(); TokenKind::Pipe }
                 b'^' => { self.bump(); TokenKind::Caret }
+                b'&' => { self.bump(); TokenKind::Amp }
+                b'@' => { self.bump(); TokenKind::At }
                 b':' if self.peek_at(1) == Some(b':') && self.peek_at(2) == Some(b'=') => {
                     self.bump(); self.bump(); self.bump(); TokenKind::Assign
                 }
@@ -104,6 +115,7 @@ impl<'a> Lexer<'a> {
                     self.bump(); self.bump(); self.bump(); TokenKind::Ellipsis
                 }
                 b'.' if self.peek_at(1) == Some(b'.') => { self.bump(); self.bump(); TokenKind::DotDot }
+                b'.' => { self.bump(); TokenKind::Dot }
                 b'"' => {
                     self.bump();
                     let mut bytes = Vec::new();
@@ -157,6 +169,7 @@ struct Parser { tokens: Vec<Token>, pos: usize }
 impl Parser {
     fn new(tokens: Vec<Token>) -> Self { Self { tokens, pos: 0 } }
     fn peek(&self) -> &Token { self.tokens.get(self.pos).unwrap_or_else(|| self.tokens.last().unwrap()) }
+    fn peek_at(&self, offset: usize) -> &Token { self.tokens.get(self.pos + offset).unwrap_or_else(|| self.tokens.last().unwrap()) }
     fn bump(&mut self) -> Token {
         let t = self.peek().clone();
         if self.pos + 1 < self.tokens.len() { self.pos += 1; }
@@ -167,6 +180,7 @@ impl Parser {
         ParseError { message: msg.into(), line: t.line, col: t.col }
     }
     fn is_keyword(&self, kw: &str) -> bool { matches!(&self.peek().kind, TokenKind::Ident(s) if s == kw) }
+    fn is_keyword_at(&self, offset: usize, kw: &str) -> bool { matches!(&self.peek_at(offset).kind, TokenKind::Ident(s) if s == kw) }
     fn eat_keyword(&mut self, kw: &str) -> bool { if self.is_keyword(kw) { self.bump(); true } else { false } }
     fn expect_keyword(&mut self, kw: &str) -> Result<(), ParseError> {
         if self.eat_keyword(kw) { Ok(()) } else { Err(self.err(format!("expected `{kw}`"))) }
@@ -181,7 +195,185 @@ impl Parser {
         if self.peek().kind == exp { self.bump(); Ok(()) } else { Err(self.err(format!("expected {exp:?}, got {:?}", self.peek().kind))) }
     }
 
-    fn parse_module(&mut self) -> Result<Module, ParseError> {
+    fn parse_syntax_tokens(&mut self, end: &TokenKind) -> Result<Vec<SyntaxToken>, ParseError> {
+        let mut out = Vec::new();
+        while self.peek().kind != *end && self.peek().kind != TokenKind::Eof {
+            match self.peek().kind.clone() {
+                TokenKind::LBracket => {
+                    self.bump();
+                    let sub = self.parse_syntax_tokens(&TokenKind::RBracket)?;
+                    self.expect(TokenKind::RBracket)?;
+                    out.push(SyntaxToken::Optional(sub));
+                }
+                TokenKind::Amp => {
+                    self.bump();
+                    out.push(SyntaxToken::Field(self.expect_ident()?));
+                }
+                TokenKind::Ident(s) => { self.bump(); out.push(SyntaxToken::Literal(s)); }
+                TokenKind::Comma => { self.bump(); }
+                other => return Err(self.err(format!("unexpected token in WITH SYNTAX: {other:?}"))),
+            }
+        }
+        Ok(out)
+    }
+
+    fn parse_class_def(&mut self, name: String) -> Result<InfoObjectClass, ParseError> {
+        self.expect(TokenKind::LBrace)?;
+        let mut fields = Vec::new();
+        while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
+            self.expect(TokenKind::Amp)?;
+            let fname = self.expect_ident()?;
+            let ty = if matches!(self.peek().kind, TokenKind::Comma | TokenKind::RBrace)
+                || self.is_keyword("UNIQUE")
+                || self.is_keyword("OPTIONAL")
+            {
+                None
+            } else {
+                Some(self.parse_type()?)
+            };
+            let (mut unique, mut optional) = (false, false);
+            loop {
+                if self.eat_keyword("UNIQUE") { unique = true; }
+                else if self.eat_keyword("OPTIONAL") { optional = true; }
+                else { break; }
+            }
+            fields.push(ClassField { name: fname, ty, unique, optional });
+            if self.peek().kind == TokenKind::Comma { self.bump(); } else { break; }
+        }
+        self.expect(TokenKind::RBrace)?;
+        let syntax = if self.eat_keyword("WITH") {
+            self.expect_keyword("SYNTAX")?;
+            self.expect(TokenKind::LBrace)?;
+            let s = self.parse_syntax_tokens(&TokenKind::RBrace)?;
+            self.expect(TokenKind::RBrace)?;
+            s
+        } else {
+            Vec::new()
+        };
+        Ok(InfoObjectClass { name, fields, syntax })
+    }
+
+    fn is_object_set_body(&self) -> bool {
+        if self.peek().kind != TokenKind::LBrace { return false; }
+        match self.peek_at(1).kind {
+            TokenKind::RBrace | TokenKind::Ellipsis | TokenKind::LBrace => return true,
+            TokenKind::Amp => return false,
+            _ => {}
+        }
+        if matches!(self.peek_at(1).kind, TokenKind::Ident(_)) && self.peek_at(2).kind == TokenKind::RBrace {
+            return true;
+        }
+        let mut depth = 0usize;
+        let mut i = 1usize;
+        loop {
+            match &self.peek_at(i).kind {
+                TokenKind::LBrace => depth += 1,
+                TokenKind::RBrace if depth == 0 => return false,
+                TokenKind::RBrace => depth -= 1,
+                TokenKind::Pipe | TokenKind::Ellipsis if depth == 0 => return true,
+                TokenKind::Eof => return false,
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    fn parse_object_field_val(&mut self, is_type: bool) -> Result<ObjectFieldVal, ParseError> {
+        if is_type { return Ok(ObjectFieldVal::Type(self.parse_type()?)); }
+        if self.eat_keyword("TRUE") { return Ok(ObjectFieldVal::Bool(true)); }
+        if self.eat_keyword("FALSE") { return Ok(ObjectFieldVal::Bool(false)); }
+        match self.peek().kind.clone() {
+            TokenKind::Number(n) => { self.bump(); Ok(ObjectFieldVal::Int(n)) }
+            TokenKind::Str(s) => { self.bump(); Ok(ObjectFieldVal::Str(s)) }
+            TokenKind::Ident(s) => { self.bump(); Ok(ObjectFieldVal::Ident(s)) }
+            other => Err(self.err(format!("expected object field value, got {other:?}"))),
+        }
+    }
+
+    fn syntax_starts_here(&self, tokens: &[SyntaxToken]) -> bool {
+        match tokens.first() {
+            Some(SyntaxToken::Literal(kw)) => self.is_keyword(kw),
+            Some(SyntaxToken::Optional(sub)) => self.syntax_starts_here(sub),
+            Some(SyntaxToken::Field(_)) => !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Pipe | TokenKind::Comma | TokenKind::Eof),
+            None => false,
+        }
+    }
+
+    fn match_syntax_tokens(
+        &mut self,
+        tokens: &[SyntaxToken],
+        cls: &InfoObjectClass,
+        values: &mut Vec<(String, ObjectFieldVal)>,
+    ) -> Result<(), ParseError> {
+        for tok in tokens {
+            match tok {
+                SyntaxToken::Literal(kw) => self.expect_keyword(kw)?,
+                SyntaxToken::Field(fname) => {
+                    let is_type = cls.fields.iter().find(|f| f.name == *fname).is_some_and(|f| f.ty.is_none());
+                    let val = self.parse_object_field_val(is_type)?;
+                    values.push((fname.clone(), val));
+                }
+                SyntaxToken::Optional(sub) => {
+                    if self.syntax_starts_here(sub) {
+                        self.match_syntax_tokens(sub, cls, values)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_object_body(&mut self, cls: Option<&InfoObjectClass>) -> Result<Vec<(String, ObjectFieldVal)>, ParseError> {
+        self.expect(TokenKind::LBrace)?;
+        let mut values = Vec::new();
+        let use_syntax = cls.is_some_and(|c| !c.syntax.is_empty()) && self.peek().kind != TokenKind::Amp;
+        if use_syntax {
+            self.match_syntax_tokens(&cls.unwrap().syntax, cls.unwrap(), &mut values)?;
+        } else {
+            while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
+                self.expect(TokenKind::Amp)?;
+                let fname = self.expect_ident()?;
+                let is_type = cls
+                    .and_then(|c| c.fields.iter().find(|f| f.name == fname))
+                    .map(|f| f.ty.is_none())
+                    .unwrap_or_else(|| fname.chars().next().is_some_and(|ch| ch.is_ascii_uppercase()));
+                let val = self.parse_object_field_val(is_type)?;
+                values.push((fname, val));
+                if self.peek().kind == TokenKind::Comma { self.bump(); } else { break; }
+            }
+        }
+        self.expect(TokenKind::RBrace)?;
+        Ok(values)
+    }
+
+    fn parse_object_set(
+        &mut self,
+        name: String,
+        class_name: String,
+        cls: Option<&InfoObjectClass>,
+    ) -> Result<InfoObjectSet, ParseError> {
+        self.expect(TokenKind::LBrace)?;
+        let (mut entries, mut extensible) = (Vec::new(), false);
+        while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
+            if self.peek().kind == TokenKind::Ellipsis {
+                self.bump();
+                extensible = true;
+            } else if self.peek().kind == TokenKind::LBrace {
+                entries.push(ObjectSetEntry::Inline(self.parse_object_body(cls)?));
+            } else {
+                entries.push(ObjectSetEntry::Ref(self.expect_ident()?));
+            }
+            if matches!(self.peek().kind, TokenKind::Pipe | TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        self.expect(TokenKind::RBrace)?;
+        Ok(InfoObjectSet { name, class_name, entries, extensible })
+    }
+
+    fn parse_spec_inner(&mut self) -> Result<Spec, ParseError> {
         let name = self.expect_ident()?;
         self.expect_keyword("DEFINITIONS")?;
         let mut tagging = TaggingMode::Explicit;
@@ -197,13 +389,37 @@ impl Parser {
             self.expect(TokenKind::Semi)?;
         }
         let mut assignments = Vec::new();
+        let mut classes: Vec<InfoObjectClass> = Vec::new();
+        let mut objects = Vec::new();
+        let mut object_sets = Vec::new();
         while !self.is_keyword("END") && self.peek().kind != TokenKind::Eof {
-            let type_name = self.expect_ident()?;
-            self.expect(TokenKind::Assign)?;
-            assignments.push(Assignment { name: type_name, ty: self.parse_type()? });
+            let item_name = self.expect_ident()?;
+            if self.peek().kind == TokenKind::Assign {
+                self.bump();
+                if self.eat_keyword("CLASS") {
+                    classes.push(self.parse_class_def(item_name)?);
+                } else {
+                    assignments.push(Assignment { name: item_name, ty: self.parse_type()? });
+                }
+            } else {
+                let class_name = self.expect_ident()?;
+                self.expect(TokenKind::Assign)?;
+                let cls = classes.iter().find(|c| c.name == class_name).cloned();
+                if self.is_object_set_body() {
+                    object_sets.push(self.parse_object_set(item_name, class_name, cls.as_ref())?);
+                } else {
+                    let values = self.parse_object_body(cls.as_ref())?;
+                    objects.push(InfoObject { name: item_name, class_name, values });
+                }
+            }
         }
         self.expect_keyword("END")?;
-        Ok(Module { name, tagging, extensibility_implied, assignments })
+        Ok(Spec {
+            module: Module { name, tagging, extensibility_implied, assignments },
+            classes,
+            objects,
+            object_sets,
+        })
     }
 
     fn parse_int_range_constraint(&mut self) -> Result<IntRange, ParseError> {
@@ -221,6 +437,24 @@ impl Parser {
         let range = self.parse_int_range_constraint()?;
         self.expect(TokenKind::RParen)?;
         Ok(Some(range))
+    }
+
+    fn parse_octet_or_bit_constraints(&mut self) -> Result<(Option<IntRange>, Option<Box<TypeExpr>>), ParseError> {
+        let mut size = None;
+        let mut containing = None;
+        while self.peek().kind == TokenKind::LParen {
+            if self.is_keyword_at(1, "SIZE") {
+                size = self.parse_size_constraint()?;
+            } else if self.is_keyword_at(1, "CONTAINING") {
+                self.bump();
+                self.bump();
+                containing = Some(Box::new(self.parse_type()?));
+                self.expect(TokenKind::RParen)?;
+            } else {
+                break;
+            }
+        }
+        Ok((size, containing))
     }
 
     fn parse_from_constraint(&mut self) -> Result<Vec<u8>, ParseError> {
@@ -372,11 +606,22 @@ impl Parser {
             return Ok(TypeExpr::Integer { range, named });
         }
         if self.eat_keyword("ENUMERATED") { let (items, extensible) = self.parse_named_numbers()?; return Ok(TypeExpr::Enumerated { items, extensible }); }
-        if self.eat_keyword("OCTET") { self.expect_keyword("STRING")?; return Ok(TypeExpr::OctetString { size: self.parse_size_constraint()? }); }
+        if self.eat_keyword("OCTET") {
+            self.expect_keyword("STRING")?;
+            let (size, containing) = self.parse_octet_or_bit_constraints()?;
+            return Ok(match containing {
+                Some(inner) => TypeExpr::Containing { is_bit_string: false, size, inner },
+                None => TypeExpr::OctetString { size },
+            });
+        }
         if self.eat_keyword("BIT") {
             self.expect_keyword("STRING")?;
             let named = if self.peek().kind == TokenKind::LBrace { self.parse_named_numbers()?.0 } else { Vec::new() };
-            return Ok(TypeExpr::BitString { size: self.parse_size_constraint()?, named });
+            let (size, containing) = self.parse_octet_or_bit_constraints()?;
+            return Ok(match containing {
+                Some(inner) => TypeExpr::Containing { is_bit_string: true, size, inner },
+                None => TypeExpr::BitString { size, named },
+            });
         }
         if self.eat_keyword("IA5String") { let (size, from) = self.parse_string_constraints()?; return Ok(TypeExpr::Ia5String { size, from }); }
         if self.eat_keyword("UTF8String") { return Ok(TypeExpr::Utf8String { size: self.parse_size_constraint()? }); }
@@ -398,12 +643,40 @@ impl Parser {
             let (fields, extensible, extensions) = self.parse_field_list()?;
             return Ok(TypeExpr::Set { fields, extensible, extensions });
         }
-        Ok(TypeExpr::Reference(self.expect_ident()?))
+        let name = self.expect_ident()?;
+        if self.peek().kind == TokenKind::Dot && self.peek_at(1).kind == TokenKind::Amp {
+            self.bump();
+            self.bump();
+            let field_name = self.expect_ident()?;
+            let (mut object_set, mut at_field) = (None, None);
+            if self.peek().kind == TokenKind::LParen {
+                self.bump();
+                if self.peek().kind == TokenKind::LBrace {
+                    self.bump();
+                    object_set = Some(self.expect_ident()?);
+                    self.expect(TokenKind::RBrace)?;
+                }
+                if self.peek().kind == TokenKind::LBrace {
+                    self.bump();
+                    self.expect(TokenKind::At)?;
+                    if self.peek().kind == TokenKind::Dot { self.bump(); }
+                    at_field = Some(self.expect_ident()?);
+                    self.expect(TokenKind::RBrace)?;
+                }
+                self.expect(TokenKind::RParen)?;
+            }
+            return Ok(TypeExpr::OpenType { class_name: name, field_name, object_set, at_field });
+        }
+        Ok(TypeExpr::Reference(name))
     }
 }
 
+pub fn parse_spec(input: &str) -> Result<Spec, ParseError> {
+    Parser::new(Lexer::new(input).tokenize()?).parse_spec_inner()
+}
+
 pub fn parse_module(input: &str) -> Result<Module, ParseError> {
-    Parser::new(Lexer::new(input).tokenize()?).parse_module()
+    parse_spec(input).map(|s| s.module)
 }
 
 #[cfg(test)]
@@ -510,5 +783,50 @@ mod tests {
         assert!(matches!(&m.assignments[3].ty, TypeExpr::PrintableString { size: Some(r), from: Some(a) } if r.min == 1 && r.max == 3 && a == b"XYZ"));
         assert!(matches!(&m.assignments[4].ty, TypeExpr::Set { fields, extensible: true, .. } if fields.len() == 2));
         assert!(matches!(&m.assignments[5].ty, TypeExpr::SetOf { size: Some(r), .. } if r.min == 1 && r.max == 4));
+    }
+
+    #[test]
+    fn parses_class_object_set_open_type_and_containing() {
+        let src = r#"
+            Demo10 DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+            MY-IE ::= CLASS {
+                &id INTEGER (0..65535) UNIQUE,
+                &Value
+            } WITH SYNTAX {
+                ID &id
+                TYPE &Value
+            }
+            ie-Count MY-IE ::= { ID 1 TYPE INTEGER (0..255) }
+            MyIEs MY-IE ::= {
+                ie-Count |
+                { ID 2 TYPE BOOLEAN } |
+                { &id 3, &Value NULL },
+                ...
+            }
+            ProtocolIE ::= SEQUENCE {
+                id MY-IE.&id ({MyIEs}),
+                value MY-IE.&Value ({MyIEs}{@id})
+            }
+            WrapOct ::= OCTET STRING (CONTAINING ProtocolIE)
+            WrapBit ::= BIT STRING (CONTAINING ProtocolIE)
+            END
+        "#;
+        let spec = parse_spec(src).expect("parse_spec failed");
+        assert_eq!(spec.classes.len(), 1);
+        assert_eq!(spec.classes[0].fields.len(), 2);
+        assert!(spec.classes[0].fields[0].unique);
+        assert_eq!(spec.objects.len(), 1);
+        assert_eq!(spec.object_sets.len(), 1);
+        assert_eq!(spec.object_sets[0].entries.len(), 3);
+        assert!(spec.object_sets[0].extensible);
+        assert!(matches!(&spec.module.assignments[1].ty, TypeExpr::Containing { is_bit_string: false, .. }));
+        assert!(matches!(&spec.module.assignments[2].ty, TypeExpr::Containing { is_bit_string: true, .. }));
+        match &spec.module.assignments[0].ty {
+            TypeExpr::Sequence { fields, .. } => {
+                assert!(matches!(&fields[0].ty, TypeExpr::OpenType { class_name, field_name, object_set: Some(os), at_field: None } if class_name == "MY-IE" && field_name == "id" && os == "MyIEs"));
+                assert!(matches!(&fields[1].ty, TypeExpr::OpenType { class_name, field_name, object_set: Some(os), at_field: Some(at) } if class_name == "MY-IE" && field_name == "Value" && os == "MyIEs" && at == "id"));
+            }
+            other => panic!("expected Sequence, got {other:?}"),
+        }
     }
 }
