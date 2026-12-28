@@ -4,6 +4,16 @@ Zero-allocation ASN.1 compiler and runtime (**UPER / APER / COER**) targeting **
 
 > **Status:** Private development repository. Planned dual licensing (**GPLv3** + commercial license; see [COMMERCIAL.md](COMMERCIAL.md)). No `LICENSE` file is distributed prior to public release.
 
+## Highlights (CI #85, `SampleITS` V2X Message)
+
+See [BENCHMARKS.md](BENCHMARKS.md) for full methodology, wire sizes, and code-size footprint.
+
+| Rule | C99 Encode | C99 Decode | Rust Encode | Rust Decode | C99 `.text` (`-Os`) |
+|---|---:|---:|---:|---:|---:|
+| **UPER** (63 B) | 1,004.0 ns (~1.00M ops/s) | 653.8 ns (1.53M ops/s) | 908.1 ns (1.10M ops/s) | 1,129.5 ns (885k ops/s) | 10.4 KiB |
+| **APER** (70 B) | 1,062.6 ns (941k ops/s) | 723.5 ns (1.38M ops/s) | 1,005.4 ns (995k ops/s) | 1,213.6 ns (824k ops/s) | (shared) |
+| **COER** (82 B) | 87.7 ns (11.4M ops/s) | 155.7 ns (6.42M ops/s) | 123.5 ns (8.10M ops/s) | 466.5 ns (2.14M ops/s) | 5.8 KiB |
+
 ## Architecture & Workspace
 
 | Crate / Path | Role |
