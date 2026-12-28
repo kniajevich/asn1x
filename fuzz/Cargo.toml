@@ -1,0 +1,38 @@
+[package]
+name = "asn1x-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+asn1-codec-core = { path = "../crates/asn1-codec-core" }
+asn1-oer = { path = "../crates/asn1-oer" }
+asn1-parser = { path = "../crates/asn1-parser" }
+
+[[bin]]
+name = "fuzz_per"
+path = "fuzz_targets/fuzz_per.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_oer"
+path = "fuzz_targets/fuzz_oer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_parser"
+path = "fuzz_targets/fuzz_parser.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]
