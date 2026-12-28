@@ -6,13 +6,13 @@
   - ETSI ITS (CAM/DENM) and 3GPP (NGAP/RRC) smoke tests against pycrate (UPER/APER/COER)
 """
 
+import importlib.util
 import pathlib
 import subprocess
 import sys
 import tempfile
 
-from pycrate_asn1c.asnproc import compile_text
-from pycrate_asn1rt.asnobj import ASN1Obj
+from pycrate_asn1c.asnproc import GLOBAL, PycrateGenerator, compile_text, generate_modules
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FIXTURES = ROOT / "tests" / "fixtures"
@@ -33,6 +33,26 @@ def run(cmd, cwd=None, check=True):
 
 def gen(subcmd, *args):
     return run([str(ASN1X_BIN), subcmd, *map(str, args)]).stdout
+
+
+def compile_pycrate(texts, out_py):
+    GLOBAL.clear()
+    compile_text(texts)
+    generate_modules(PycrateGenerator, str(out_py))
+    spec = importlib.util.spec_from_file_location(out_py.stem, out_py)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def enc_py(mod, tname, val, rule):
+    obj = getattr(mod, tname.replace("-", "_"))
+    obj.set_val(val)
+    if rule == "uper":
+        return obj.to_uper().hex().upper()
+    if rule == "aper":
+        return obj.to_aper().hex().upper()
+    return obj.to_coer().hex().upper()
 
 
 def main():
@@ -74,67 +94,57 @@ def main():
     rs_oer_ngap = gen("gen-oer", f_smoke, "--root", "NGAP-RRC-Smoke")
     c_oer_ngap = gen("gen-c-oer", f_smoke, "--root", "NGAP-RRC-Smoke")
 
-    # 2. Compute reference vectors via pycrate
-    py_b11 = compile_text([f_common.read_text(), f_main.read_text()])
-    m_main = py_b11["Bundle11-Main"]
-
-    def enc_py(mod, tname, val, rule):
-        obj = mod[tname]
-        obj.set_val(val)
-        if rule == "uper":
-            return obj.to_uper().hex().upper()
-        if rule == "aper":
-            return obj.to_aper().hex().upper()
-        return obj.to_coer().hex().upper()
-
-    node_val = lambda: {"value": 10, "status": "ok", "next": {"value": 20, "status": "warn", "next": {"value": 30, "status": "fail"}}}
-    expr_val = lambda: ("neg", ("neg", ("lit", 42)))
-    tree_val = lambda: {"label": "root", "children": [{"label": "c1", "children": []}, {"label": "c2", "children": [{"label": "leaf", "children": []}]}]}
-    alpha_val = lambda: {"id": 5, "beta": {"flag": True, "alpha": {"id": 9}}}
-    env_node = lambda: {"id": 1, "body": ("Node", {"value": 7, "status": "warn"})}
-    env_stat = lambda: {"id": 2, "body": ("Status", "fail")}
-
-    vecs = {
-        "node_uper": enc_py(m_main, "Node", node_val(), "uper"),
-        "node_aper": enc_py(m_main, "Node", node_val(), "aper"),
-        "node_coer": enc_py(m_main, "Node", node_val(), "coer"),
-        "expr_uper": enc_py(m_main, "Expr", expr_val(), "uper"),
-        "expr_aper": enc_py(m_main, "Expr", expr_val(), "aper"),
-        "expr_coer": enc_py(m_main, "Expr", expr_val(), "coer"),
-        "tree_uper": enc_py(m_main, "TreeNode", tree_val(), "uper"),
-        "tree_aper": enc_py(m_main, "TreeNode", tree_val(), "aper"),
-        "tree_coer": enc_py(m_main, "TreeNode", tree_val(), "coer"),
-        "alpha_uper": enc_py(m_main, "Alpha", alpha_val(), "uper"),
-        "alpha_aper": enc_py(m_main, "Alpha", alpha_val(), "aper"),
-        "alpha_coer": enc_py(m_main, "Alpha", alpha_val(), "coer"),
-        "envn_uper": enc_py(m_main, "Envelope", env_node(), "uper"),
-        "envn_aper": enc_py(m_main, "Envelope", env_node(), "aper"),
-        "envn_coer": enc_py(m_main, "Envelope", env_node(), "coer"),
-        "envs_uper": enc_py(m_main, "Envelope", env_stat(), "uper"),
-        "envs_aper": enc_py(m_main, "Envelope", env_stat(), "aper"),
-        "envs_coer": enc_py(m_main, "Envelope", env_stat(), "coer"),
-    }
-
-    py_smoke = compile_text([f_etsi_c.read_text(), f_smoke.read_text()])
-    m_etsi = py_smoke["ETSI-ITS-Smoke"]
-    m_ngap = py_smoke["NGAP-RRC-Smoke"]
-    cam_val = lambda: {"header": {"protocolVersion": 2, "messageID": 2, "stationID": 123456}, "genDeltaTime": 5555, "refPos": {"latitude": 523702160, "longitude": 48951680}, "highFreq": {"heading": 1800, "speed": 500, "accelerationControl": (0b1010000, 7)}}
-    denm_val = lambda: {"header": {"protocolVersion": 2, "messageID": 1, "stationID": 42}, "eventPosition": {"latitude": -100, "longitude": 200}, "eventType": {"causeCode": 3, "subCauseCode": 1}, "validityDuration": 3600}
-    ngap_val = lambda: {"protocolIEs": [{"id": 10, "criticality": "reject", "value": ("AMF-UE-NGAP-ID", 9876543210)}, {"id": 85, "criticality": "reject", "value": ("RAN-UE-NGAP-ID", 777)}, {"id": 15, "criticality": "ignore", "value": ("RRC-EstablishCause", "mo-Data")}]}
-    rrc_val = lambda: ("RRC-EstablishCause", "emergency")
-
-    vecs["cam_uper"] = enc_py(m_etsi, "CAM-PDU", cam_val(), "uper")
-    vecs["cam_coer"] = enc_py(m_etsi, "CAM-PDU", cam_val(), "coer")
-    vecs["denm_uper"] = enc_py(m_etsi, "DENM-PDU", denm_val(), "uper")
-    vecs["denm_coer"] = enc_py(m_etsi, "DENM-PDU", denm_val(), "coer")
-    vecs["ngap_uper"] = enc_py(m_ngap, "NGAP-InitialUEMessage", ngap_val(), "uper")
-    vecs["ngap_coer"] = enc_py(m_ngap, "NGAP-InitialUEMessage", ngap_val(), "coer")
-    vecs["rrc_uper"] = enc_py(m_ngap, "RRC-Container", rrc_val(), "uper")
-    vecs["rrc_coer"] = enc_py(m_ngap, "RRC-Container", rrc_val(), "coer")
-    del ASN1Obj
-
     with tempfile.TemporaryDirectory() as td:
         td = pathlib.Path(td)
+        # 2. Compute reference vectors via pycrate
+        py_b11 = compile_pycrate([f_common.read_text(), f_main.read_text()], td / "py_b11.py")
+        m_main = py_b11.Bundle11_Main
+
+        node_val = lambda: {"value": 10, "status": "ok", "next": {"value": 20, "status": "warn", "next": {"value": 30, "status": "fail"}}}
+        expr_val = lambda: ("neg", ("neg", ("lit", 42)))
+        tree_val = lambda: {"label": "root", "children": [{"label": "c1", "children": []}, {"label": "c2", "children": [{"label": "leaf", "children": []}]}]}
+        alpha_val = lambda: {"id": 5, "beta": {"flag": True, "alpha": {"id": 9}}}
+        env_node = lambda: {"id": 1, "body": ("Node", {"value": 7, "status": "warn"})}
+        env_stat = lambda: {"id": 2, "body": ("Status", "fail")}
+
+        vecs = {
+            "node_uper": enc_py(m_main, "Node", node_val(), "uper"),
+            "node_aper": enc_py(m_main, "Node", node_val(), "aper"),
+            "node_coer": enc_py(m_main, "Node", node_val(), "coer"),
+            "expr_uper": enc_py(m_main, "Expr", expr_val(), "uper"),
+            "expr_aper": enc_py(m_main, "Expr", expr_val(), "aper"),
+            "expr_coer": enc_py(m_main, "Expr", expr_val(), "coer"),
+            "tree_uper": enc_py(m_main, "TreeNode", tree_val(), "uper"),
+            "tree_aper": enc_py(m_main, "TreeNode", tree_val(), "aper"),
+            "tree_coer": enc_py(m_main, "TreeNode", tree_val(), "coer"),
+            "alpha_uper": enc_py(m_main, "Alpha", alpha_val(), "uper"),
+            "alpha_aper": enc_py(m_main, "Alpha", alpha_val(), "aper"),
+            "alpha_coer": enc_py(m_main, "Alpha", alpha_val(), "coer"),
+            "envn_uper": enc_py(m_main, "Envelope", env_node(), "uper"),
+            "envn_aper": enc_py(m_main, "Envelope", env_node(), "aper"),
+            "envn_coer": enc_py(m_main, "Envelope", env_node(), "coer"),
+            "envs_uper": enc_py(m_main, "Envelope", env_stat(), "uper"),
+            "envs_aper": enc_py(m_main, "Envelope", env_stat(), "aper"),
+            "envs_coer": enc_py(m_main, "Envelope", env_stat(), "coer"),
+        }
+
+        py_smoke = compile_pycrate([f_etsi_c.read_text(), f_smoke.read_text()], td / "py_smoke.py")
+        m_etsi = py_smoke.ETSI_ITS_Smoke
+        m_ngap = py_smoke.NGAP_RRC_Smoke
+        cam_val = lambda: {"header": {"protocolVersion": 2, "messageID": 2, "stationID": 123456}, "genDeltaTime": 5555, "refPos": {"latitude": 523702160, "longitude": 48951680}, "highFreq": {"heading": 1800, "speed": 500, "accelerationControl": (0b1010000, 7)}}
+        denm_val = lambda: {"header": {"protocolVersion": 2, "messageID": 1, "stationID": 42}, "eventPosition": {"latitude": -100, "longitude": 200}, "eventType": {"causeCode": 3, "subCauseCode": 1}, "validityDuration": 3600}
+        ngap_val = lambda: {"protocolIEs": [{"id": 10, "criticality": "reject", "value": ("AMF-UE-NGAP-ID", 9876543210)}, {"id": 85, "criticality": "reject", "value": ("RAN-UE-NGAP-ID", 777)}, {"id": 15, "criticality": "ignore", "value": ("RRC-EstablishCause", "mo-Data")}]}
+        rrc_val = lambda: ("RRC-EstablishCause", "emergency")
+
+        vecs["cam_uper"] = enc_py(m_etsi, "CAM-PDU", cam_val(), "uper")
+        vecs["cam_coer"] = enc_py(m_etsi, "CAM-PDU", cam_val(), "coer")
+        vecs["denm_uper"] = enc_py(m_etsi, "DENM-PDU", denm_val(), "uper")
+        vecs["denm_coer"] = enc_py(m_etsi, "DENM-PDU", denm_val(), "coer")
+        vecs["ngap_uper"] = enc_py(m_ngap, "NGAP-InitialUEMessage", ngap_val(), "uper")
+        vecs["ngap_coer"] = enc_py(m_ngap, "NGAP-InitialUEMessage", ngap_val(), "coer")
+        vecs["rrc_uper"] = enc_py(m_ngap, "RRC-Container", rrc_val(), "uper")
+        vecs["rrc_coer"] = enc_py(m_ngap, "RRC-Container", rrc_val(), "coer")
+
         # 3. Compile & run Rust verification crate
         src_dir = td / "src"
         src_dir.mkdir()
