@@ -613,24 +613,50 @@ impl Parser {
         })
     }
 
-    fn parse_int_range_constraint(&mut self) -> Result<IntRange, ParseError> {
+    fn parse_int_range_constraint_opt(&mut self) -> Result<Option<IntRange>, ParseError> {
         self.expect(TokenKind::LParen)?;
-        let min = self.parse_int_value()?;
-        let max = if self.peek().kind == TokenKind::DotDot { self.bump(); self.parse_int_value()? } else { min };
-        let extensible = if self.peek().kind == TokenKind::Comma { self.bump(); self.expect(TokenKind::Ellipsis)?; true } else { false };
+        let mut unbounded = false;
+        let min = if self.eat_keyword("MIN") {
+            unbounded = true;
+            0
+        } else {
+            self.parse_int_value()?
+        };
+        let max = if self.peek().kind == TokenKind::DotDot {
+            self.bump();
+            if self.eat_keyword("MAX") {
+                unbounded = true;
+                min
+            } else {
+                self.parse_int_value()?
+            }
+        } else {
+            min
+        };
+        let extensible = if self.peek().kind == TokenKind::Comma {
+            self.bump();
+            self.expect(TokenKind::Ellipsis)?;
+            true
+        } else {
+            false
+        };
         self.expect(TokenKind::RParen)?;
-        Ok(IntRange { min, max, extensible })
+        if unbounded {
+            Ok(None)
+        } else {
+            Ok(Some(IntRange { min, max, extensible }))
+        }
     }
 
     fn parse_size_constraint(&mut self) -> Result<Option<IntRange>, ParseError> {
         if self.eat_keyword("SIZE") {
-            return Ok(Some(self.parse_int_range_constraint()?));
+            return self.parse_int_range_constraint_opt();
         }
         if self.peek().kind != TokenKind::LParen { return Ok(None); }
         self.bump(); self.expect_keyword("SIZE")?;
-        let range = self.parse_int_range_constraint()?;
+        let range = self.parse_int_range_constraint_opt()?;
         self.expect(TokenKind::RParen)?;
-        Ok(Some(range))
+        Ok(range)
     }
 
     fn parse_octet_or_bit_constraints(&mut self) -> Result<(Option<IntRange>, Option<Box<TypeExpr>>), ParseError> {
@@ -638,7 +664,7 @@ impl Parser {
         let mut containing = None;
         loop {
             if self.eat_keyword("SIZE") {
-                size = Some(self.parse_int_range_constraint()?);
+                size = self.parse_int_range_constraint_opt()?;
             } else if self.peek().kind == TokenKind::LParen {
                 if self.is_keyword_at(1, "SIZE") {
                     size = self.parse_size_constraint()?;
@@ -713,7 +739,7 @@ impl Parser {
         loop {
             if self.eat_keyword("SIZE") {
                 if size.is_some() { return Err(self.err("duplicate SIZE constraint")); }
-                size = Some(self.parse_int_range_constraint()?);
+                size = self.parse_int_range_constraint_opt()?;
             } else if self.is_keyword("FROM") {
                 if from.is_some() { return Err(self.err("duplicate FROM constraint")); }
                 from = Some(self.parse_from_constraint()?);
@@ -730,7 +756,7 @@ impl Parser {
                 loop {
                     if self.eat_keyword("SIZE") {
                         if size.is_some() { return Err(self.err("duplicate SIZE constraint")); }
-                        size = Some(self.parse_int_range_constraint()?);
+                        size = self.parse_int_range_constraint_opt()?;
                     } else if self.is_keyword("FROM") {
                         if from.is_some() { return Err(self.err("duplicate FROM constraint")); }
                         from = Some(self.parse_from_constraint()?);
@@ -832,7 +858,7 @@ impl Parser {
         if self.eat_keyword("NULL") { return Ok(TypeExpr::Null); }
         if self.eat_keyword("INTEGER") {
             let named = if self.peek().kind == TokenKind::LBrace { self.parse_named_numbers()?.0 } else { Vec::new() };
-            let range = if self.peek().kind == TokenKind::LParen { Some(self.parse_int_range_constraint()?) } else { None };
+            let range = if self.peek().kind == TokenKind::LParen { self.parse_int_range_constraint_opt()? } else { None };
             self.skip_non_per_constraints()?;
             return Ok(TypeExpr::Integer { range, named });
         }
@@ -1600,5 +1626,13 @@ mod tests {
         let src = "Ae DEFINITIONS AUTOMATIC TAGS ::= BEGIN EndEntityType ::= BIT STRING { app (0), enrol (1) } (SIZE (8)) (ALL EXCEPT {}) END";
         let m = parse_module(src).expect("parse failed");
         assert!(matches!(&m.assignments[0].ty, TypeExpr::BitString { size: Some(r), named } if r.min == 8 && r.max == 8 && named.len() == 2));
+    }
+
+    #[test]
+    fn parses_min_max_range_constraints() {
+        let src = "Mm DEFINITIONS AUTOMATIC TAGS ::= BEGIN Poly ::= SEQUENCE SIZE(3..MAX) OF BOOLEAN Unb ::= INTEGER (0..MAX) END";
+        let m = parse_module(src).expect("parse failed");
+        assert!(matches!(&m.assignments[0].ty, TypeExpr::SequenceOf { size: None, .. }));
+        assert!(matches!(&m.assignments[1].ty, TypeExpr::Integer { range: None, .. }));
     }
 }
