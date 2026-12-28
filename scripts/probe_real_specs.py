@@ -13,6 +13,7 @@ CLI = ROOT / "target" / "debug" / "asn1-cli"
 C_PER_RT = ROOT / "runtime" / "c" / "asn1x_per.h"
 C_OER_RT = ROOT / "runtime" / "c" / "asn1x_oer.h"
 VANETZA_REPO = "https://github.com/riebl/vanetza.git"
+LOC_RE = re.compile(r"^(?:(?:resolve|parse) error:\s*)?(.+?):\s*(\d+):(\d+):")
 
 
 def fetch_asn_files(dst_repo: pathlib.Path) -> list[pathlib.Path]:
@@ -29,31 +30,28 @@ def fetch_asn_files(dst_repo: pathlib.Path) -> list[pathlib.Path]:
 
 def first_module_name(path: pathlib.Path) -> str | None:
     txt = path.read_text(encoding="utf-8", errors="replace")
-    m = re.search(r"^\s*([A-Za-z][A-Za-z0-9-]*)\s+(?:\{[^}]*\}\s*)?DEFINITIONS", txt, re.M)
+    m = re.search(r"(?:^|\n)\s*([A-Za-z][A-Za-z0-9-]*)\s+(?:\{.*?\}\s*)?DEFINITIONS\b", txt, re.S)
     return m.group(1) if m else None
 
 
 def show_context(err_text: str, all_files: dict[str, pathlib.Path]) -> None:
     for line in err_text.splitlines():
         print(f"    {line}", flush=True)
-        parts = line.split(":")
-        for idx in range(len(parts) - 2):
-            if parts[idx + 1].isdigit() and parts[idx + 2].isdigit():
-                candidate = parts[idx].strip()
-                if candidate.startswith("parse error"):
-                    continue
-                p = pathlib.Path(candidate)
-                if not p.exists():
-                    p = all_files.get(p.name, p)
-                if p.exists():
-                    ln_no = int(parts[idx + 1])
-                    src_lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
-                    lo = max(1, ln_no - 2)
-                    hi = min(len(src_lines), ln_no + 2)
-                    for k in range(lo, hi + 1):
-                        mark = ">" if k == ln_no else " "
-                        print(f"      {mark} {k:4d}: {src_lines[k - 1]}", flush=True)
-                break
+        m = LOC_RE.match(line.strip())
+        if not m:
+            continue
+        raw_path, ln_s, _ = m.groups()
+        p = pathlib.Path(raw_path.strip())
+        if not p.exists():
+            p = all_files.get(p.name, p)
+        if p.exists():
+            ln_no = int(ln_s)
+            src_lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+            lo = max(1, ln_no - 3)
+            hi = min(len(src_lines), ln_no + 3)
+            for k in range(lo, hi + 1):
+                mark = ">" if k == ln_no else " "
+                print(f"      {mark} {k:4d}: {src_lines[k - 1]}", flush=True)
 
 
 def probe_c_compile(tmp: pathlib.Path, header_name: str, header_text: str, rt_src: pathlib.Path) -> tuple[bool, str]:
@@ -106,10 +104,7 @@ def main() -> int:
         tmp_path = pathlib.Path(tmp)
         repo_dir = tmp_path / "vanetza"
         asn_files = fetch_asn_files(repo_dir)
-        print(f"Found {len(asn_files)} .asn files in vanetza:", flush=True)
-        for f in asn_files:
-            print(f"  - {f.relative_to(repo_dir)} ({f.stat().st_size:,} B)", flush=True)
-        print(flush=True)
+        print(f"Found {len(asn_files)} .asn files in vanetza", flush=True)
         by_name = {f.name: f for f in asn_files}
 
         cdd = pick_first(asn_files, "102894", "cdd") or pick_first(asn_files, "its-container")
@@ -126,7 +121,8 @@ def main() -> int:
             targets.append(("ETSI-CAM", [cam, cdd], first_module_name(cam)))
         if ieee_files:
             main_ieee = pick_first(ieee_files, "ieee1609dot2.asn") or ieee_files[0]
-            targets.append(("IEEE-1609.2", ieee_files, first_module_name(main_ieee)))
+            root_ieee = first_module_name(main_ieee) or "IEEE1609dot2"
+            targets.append(("IEEE-1609.2", ieee_files, root_ieee))
 
         if not targets:
             print("No matching ETSI/IEEE targets found!", flush=True)
