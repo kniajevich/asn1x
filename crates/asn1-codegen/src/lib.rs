@@ -23,7 +23,7 @@ fn to_pascal_case(name: &str) -> String {
             out.push_str(chars.as_str());
         }
     }
-    out
+    if out == "Self" { "Self_".to_owned() } else { out }
 }
 
 fn to_snake_case(name: &str) -> String {
