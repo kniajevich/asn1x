@@ -43,6 +43,8 @@ enum TokenKind {
     Ident(String),
     Number(i128),
     Str(String),
+    HexStr(String),
+    BinStr(String),
     Assign,
     LBrace,
     RBrace,
@@ -146,6 +148,33 @@ impl<'a> Lexer<'a> {
                 }
                 b'.' if self.peek_at(1) == Some(b'.') => { self.bump(); self.bump(); TokenKind::DotDot }
                 b'.' => { self.bump(); TokenKind::Dot }
+                b'\'' => {
+                    self.bump();
+                    let mut s = String::new();
+                    loop {
+                        match self.bump() {
+                            Some(b'\'') => break,
+                            Some(ch) if ch.is_ascii_whitespace() => {}
+                            Some(ch) => s.push(ch as char),
+                            None => return Err(self.err("unterminated bit/hex string literal")),
+                        }
+                    }
+                    match self.bump() {
+                        Some(b'H') | Some(b'h') => {
+                            if !s.bytes().all(|c| c.is_ascii_hexdigit()) {
+                                return Err(self.err("invalid hex digit in H-string literal"));
+                            }
+                            TokenKind::HexStr(s)
+                        }
+                        Some(b'B') | Some(b'b') => {
+                            if !s.bytes().all(|c| c == b'0' || c == b'1') {
+                                return Err(self.err("invalid binary digit in B-string literal"));
+                            }
+                            TokenKind::BinStr(s)
+                        }
+                        _ => return Err(self.err("expected 'H' or 'B' suffix after quoted bit/hex string")),
+                    }
+                }
                 b'"' => {
                     self.bump();
                     let mut bytes = Vec::new();
@@ -375,6 +404,8 @@ impl Parser {
         match self.peek().kind.clone() {
             TokenKind::Number(n) => { self.bump(); Ok(ObjectFieldVal::Int(n)) }
             TokenKind::Str(s) => { self.bump(); Ok(ObjectFieldVal::Str(s)) }
+            TokenKind::HexStr(s) => { self.bump(); Ok(ObjectFieldVal::Str(format!("'{s}'H"))) }
+            TokenKind::BinStr(s) => { self.bump(); Ok(ObjectFieldVal::Str(format!("'{s}'B"))) }
             TokenKind::Ident(s) => { self.bump(); Ok(ObjectFieldVal::Ident(s)) }
             other => Err(self.err(format!("expected object field value, got {other:?}"))),
         }
@@ -405,8 +436,7 @@ impl Parser {
                 }
                 SyntaxToken::Optional(sub) => {
                     if self.syntax_starts_here(sub) {
-                        self.match_syntax_tokens(sub, cls, values)?;
-                    }
+                        self.match_syntax_tokens(sub, cls, values)?; }
                 }
             }
         }
@@ -569,6 +599,9 @@ impl Parser {
     }
 
     fn parse_size_constraint(&mut self) -> Result<Option<IntRange>, ParseError> {
+        if self.eat_keyword("SIZE") {
+            return Ok(Some(self.parse_int_range_constraint()?));
+        }
         if self.peek().kind != TokenKind::LParen { return Ok(None); }
         self.bump(); self.expect_keyword("SIZE")?;
         let range = self.parse_int_range_constraint()?;
@@ -579,14 +612,20 @@ impl Parser {
     fn parse_octet_or_bit_constraints(&mut self) -> Result<(Option<IntRange>, Option<Box<TypeExpr>>), ParseError> {
         let mut size = None;
         let mut containing = None;
-        while self.peek().kind == TokenKind::LParen {
-            if self.is_keyword_at(1, "SIZE") {
-                size = self.parse_size_constraint()?;
-            } else if self.is_keyword_at(1, "CONTAINING") {
-                self.bump();
-                self.bump();
-                containing = Some(Box::new(self.parse_type()?));
-                self.expect(TokenKind::RParen)?;
+        loop {
+            if self.eat_keyword("SIZE") {
+                size = Some(self.parse_int_range_constraint()?);
+            } else if self.peek().kind == TokenKind::LParen {
+                if self.is_keyword_at(1, "SIZE") {
+                    size = self.parse_size_constraint()?;
+                } else if self.is_keyword_at(1, "CONTAINING") {
+                    self.bump();
+                    self.bump();
+                    containing = Some(Box::new(self.parse_type()?));
+                    self.expect(TokenKind::RParen)?;
+                } else {
+                    break;
+                }
             } else {
                 break;
             }
@@ -641,25 +680,35 @@ impl Parser {
     fn parse_string_constraints(&mut self) -> Result<(Option<IntRange>, Option<Vec<u8>>), ParseError> {
         let mut size = None;
         let mut from = None;
-        while self.peek().kind == TokenKind::LParen {
-            self.bump();
-            loop {
-                if self.eat_keyword("SIZE") {
-                    if size.is_some() { return Err(self.err("duplicate SIZE constraint")); }
-                    size = Some(self.parse_int_range_constraint()?);
-                } else if self.is_keyword("FROM") {
-                    if from.is_some() { return Err(self.err("duplicate FROM constraint")); }
-                    from = Some(self.parse_from_constraint()?);
-                } else {
-                    return Err(self.err("expected `SIZE` or `FROM` constraint"));
+        loop {
+            if self.eat_keyword("SIZE") {
+                if size.is_some() { return Err(self.err("duplicate SIZE constraint")); }
+                size = Some(self.parse_int_range_constraint()?);
+            } else if self.is_keyword("FROM") {
+                if from.is_some() { return Err(self.err("duplicate FROM constraint")); }
+                from = Some(self.parse_from_constraint()?);
+            } else if self.peek().kind == TokenKind::LParen {
+                self.bump();
+                loop {
+                    if self.eat_keyword("SIZE") {
+                        if size.is_some() { return Err(self.err("duplicate SIZE constraint")); }
+                        size = Some(self.parse_int_range_constraint()?);
+                    } else if self.is_keyword("FROM") {
+                        if from.is_some() { return Err(self.err("duplicate FROM constraint")); }
+                        from = Some(self.parse_from_constraint()?);
+                    } else {
+                        return Err(self.err("expected `SIZE` or `FROM` constraint"));
+                    }
+                    if self.peek().kind == TokenKind::Caret || self.is_keyword("INTERSECTION") {
+                        self.bump();
+                    } else {
+                        break;
+                    }
                 }
-                if self.peek().kind == TokenKind::Caret || self.is_keyword("INTERSECTION") {
-                    self.bump();
-                } else {
-                    break;
-                }
+                self.expect(TokenKind::RParen)?;
+            } else {
+                break;
             }
-            self.expect(TokenKind::RParen)?;
         }
         Ok((size, from))
     }
@@ -689,6 +738,8 @@ impl Parser {
         match self.peek().kind.clone() {
             TokenKind::Number(n) => { self.bump(); Ok(DefaultValue::Int(n)) }
             TokenKind::Str(s) => { self.bump(); Ok(DefaultValue::Str(s)) }
+            TokenKind::HexStr(s) => { self.bump(); Ok(DefaultValue::Str(format!("'{s}'H"))) }
+            TokenKind::BinStr(s) => { self.bump(); Ok(DefaultValue::Str(format!("'{s}'B"))) }
             TokenKind::Ident(s) => { self.bump(); Ok(DefaultValue::Ident(s)) }
             _ => Err(self.err("expected DEFAULT value literal")),
         }
@@ -1007,7 +1058,7 @@ fn resolve_loaded_sources(
             }
             loaded_labels.insert(label.clone());
             all_tokens.push((label.clone(), tokens));
-            loaded_sources.push((label.clone(), content.clone()));
+            loaded_sources.push((label, content.clone()));
         }
     }
 
@@ -1462,5 +1513,20 @@ mod tests {
         assert_eq!(specs.len(), 2);
         let merged = resolve_sources(&[("all.asn", src)], Some("ModB")).expect("resolve failed");
         assert_eq!(merged.module.assignments.len(), 2);
+    }
+
+    #[test]
+    fn parses_unparenthesized_size_and_hex_bin_defaults() {
+        let src = "RealSyntax DEFINITIONS AUTOMATIC TAGS ::= BEGIN Path ::= SEQUENCE SIZE(1..40) OF BOOLEAN Raw ::= OCTET STRING SIZE(4) Rec ::= SEQUENCE { flags BIT STRING DEFAULT '00 01'H, mask BIT STRING DEFAULT '1010'B } END";
+        let m = parse_module(src).expect("parse failed");
+        assert!(matches!(&m.assignments[0].ty, TypeExpr::SequenceOf { size: Some(r), .. } if r.min == 1 && r.max == 40));
+        assert!(matches!(&m.assignments[1].ty, TypeExpr::OctetString { size: Some(r) } if r.min == 4 && r.max == 4));
+        match &m.assignments[2].ty {
+            TypeExpr::Sequence { fields, .. } => {
+                assert_eq!(fields[0].default, Some(DefaultValue::Str("'0001'H".to_owned())));
+                assert_eq!(fields[1].default, Some(DefaultValue::Str("'1010'B".to_owned())));
+            }
+            other => panic!("expected Sequence, got {other:?}"),
+        }
     }
 }
