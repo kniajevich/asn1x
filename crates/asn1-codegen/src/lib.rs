@@ -102,10 +102,6 @@ impl RecursionInfo {
         self.scc_id[u] == self.scc_id[v] && self.is_cyclic_scc[self.scc_id[u]]
     }
 
-    pub(crate) fn is_recursive_type(&self, name: &str) -> bool {
-        self.index_by_name.get(name).is_some_and(|&u| self.is_cyclic_scc[self.scc_id[u]])
-    }
-
     /// Deterministic topological order over non-cyclic (by-value) dependencies: deps before owners.
     pub(crate) fn topo_order(&self) -> Vec<usize> {
         let n = self.adj.len();
@@ -478,7 +474,7 @@ fn rust_default_expr(ty: &TypeExpr, def: &DefaultValue, assignments: &[Assignmen
                 Some(TypeExpr::Enumerated { .. }) => format!("{}::{}", to_pascal_case(rname), to_pascal_case(ident)),
                 Some(TypeExpr::Integer { named, .. }) => {
                     let v = resolve_named_value(named, ident).unwrap_or(0);
-                    format!("{v}i128")
+                    format!("{}({v}i128)", to_pascal_case(rname))
                 }
                 _ => format!("{}::{}", to_pascal_case(rname), to_pascal_case(ident)),
             },
@@ -549,11 +545,9 @@ fn emit_encode(out: &mut String, indent: &str, ty: &TypeExpr, val_ref: &str, spe
             let _ = writeln!(out, "{indent}    }}");
             let _ = writeln!(out, "{indent}    let _cbytes = _cw.finish()?;");
             if *is_bit_string {
-                let _ = writeln!(out, "{indent}    w.write_bit_string(rule, _cbytes, _cbytes.len() * 8, {}, false)?;
-", size_constraint_expr(size));
+                let _ = writeln!(out, "{indent}    w.write_bit_string(rule, _cbytes, _cbytes.len() * 8, {}, false)?;", size_constraint_expr(size));
             } else {
-                let _ = writeln!(out, "{indent}    w.write_octet_string(rule, _cbytes, {})?;
-", size_constraint_expr(size));
+                let _ = writeln!(out, "{indent}    w.write_octet_string(rule, _cbytes, {})?;", size_constraint_expr(size));
             }
             let _ = writeln!(out, "{indent}}}");
         }
@@ -1143,6 +1137,7 @@ mod tests {
         assert!(code.contains("let _is_def_flag = self.flag == true;"));
         assert!(code.contains("let _is_def_label = self.label.as_str() == \"ok\";"));
         assert!(code.contains("0x20u8..=0x7eu8"));
+        assert!(code.contains("Self::B => {\n") == false);
         assert!(code.contains("Self::B => {"));
         assert!(code.contains("Self::C(v) => {"));
         assert!(code.contains("write_normally_small_nonneg(rule, 1)"));
