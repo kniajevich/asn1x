@@ -436,7 +436,8 @@ impl Parser {
                 }
                 SyntaxToken::Optional(sub) => {
                     if self.syntax_starts_here(sub) {
-                        self.match_syntax_tokens(sub, cls, values)?; }
+                        self.match_syntax_tokens(sub, cls, values)?;
+                    }
                 }
             }
         }
@@ -1058,7 +1059,7 @@ fn resolve_loaded_sources(
             }
             loaded_labels.insert(label.clone());
             all_tokens.push((label.clone(), tokens));
-            loaded_sources.push((label, content.clone()));
+            loaded_sources.push((label.clone(), content.clone()));
         }
     }
 
