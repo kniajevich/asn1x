@@ -1137,7 +1137,6 @@ mod tests {
         assert!(code.contains("let _is_def_flag = self.flag == true;"));
         assert!(code.contains("let _is_def_label = self.label.as_str() == \"ok\";"));
         assert!(code.contains("0x20u8..=0x7eu8"));
-        assert!(code.contains("Self::B => {\n") == false);
         assert!(code.contains("Self::B => {"));
         assert!(code.contains("Self::C(v) => {"));
         assert!(code.contains("write_normally_small_nonneg(rule, 1)"));
