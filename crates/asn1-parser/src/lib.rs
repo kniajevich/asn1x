@@ -323,6 +323,13 @@ impl Parser {
         Ok(())
     }
 
+    fn skip_ref_constraints(&mut self) -> Result<(), ParseError> {
+        while self.peek().kind == TokenKind::LParen {
+            self.skip_balanced(TokenKind::LParen, TokenKind::RParen)?;
+        }
+        Ok(())
+    }
+
     fn find_class<'a>(&'a self, local: &'a [InfoObjectClass], name: &str) -> Option<&'a InfoObjectClass> {
         local.iter().find(|c| c.name == name)
             .or_else(|| self.ext_classes.iter().find(|c| c.name == name))
@@ -882,7 +889,7 @@ impl Parser {
             }
             return Ok(TypeExpr::OpenType { class_name: name, field_name, object_set, at_field });
         }
-        self.skip_non_per_constraints()?;
+        self.skip_ref_constraints()?;
         Ok(TypeExpr::Reference(name))
     }
 }
@@ -1555,9 +1562,9 @@ mod tests {
     }
 
     #[test]
-    fn parses_with_components_constraint() {
-        let src = "Wc DEFINITIONS AUTOMATIC TAGS ::= BEGIN Payload ::= SEQUENCE { data BOOLEAN OPTIONAL, extra BOOLEAN OPTIONAL, ... } (WITH COMPONENTS { ..., data PRESENT } | WITH COMPONENTS { ..., extra PRESENT }) END";
+    fn parses_with_components_and_ref_constraints() {
+        let src = "Wc DEFINITIONS AUTOMATIC TAGS ::= BEGIN Uint8 ::= INTEGER (0..255) Payload ::= SEQUENCE { ver Uint8(3), data BOOLEAN OPTIONAL, extra BOOLEAN OPTIONAL, ... } (WITH COMPONENTS { ..., data PRESENT } | WITH COMPONENTS { ..., extra PRESENT }) END";
         let m = parse_module(src).expect("parse failed");
-        assert_eq!(m.assignments.len(), 1);
+        assert_eq!(m.assignments.len(), 2);
     }
 }
