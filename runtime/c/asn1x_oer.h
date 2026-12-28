@@ -203,6 +203,30 @@ static inline asn1x_oer_err_t asn1x_oer_read_constrained_i64(asn1x_oer_reader_t 
     return ASN1X_OER_OK;
 }
 
+static inline asn1x_oer_err_t asn1x_oer_write_constrained_u64(asn1x_oer_writer_t *w, uint64_t val, uint64_t lb, uint64_t ub) {
+    if (lb > ub) return ASN1X_OER_ERR_INVALID_CONSTRAINT;
+    if (val < lb || val > ub) return ASN1X_OER_ERR_OUT_OF_RANGE;
+    size_t width = (ub <= 0xFFU) ? 1U : (ub <= 0xFFFFU) ? 2U : (ub <= 0xFFFFFFFFU) ? 4U : 8U;
+    uint8_t tmp[8];
+    for (size_t i = 0U; i < 8U; i++) tmp[i] = (uint8_t)(val >> (56U - (uint32_t)(i * 8U)));
+    return asn1x_oer_write_bytes(w, &tmp[8U - width], width);
+}
+
+static inline asn1x_oer_err_t asn1x_oer_read_constrained_u64(asn1x_oer_reader_t *r, uint64_t lb, uint64_t ub, uint64_t *out) {
+    if (lb > ub) return ASN1X_OER_ERR_INVALID_CONSTRAINT;
+    size_t width = (ub <= 0xFFU) ? 1U : (ub <= 0xFFFFU) ? 2U : (ub <= 0xFFFFFFFFU) ? 4U : 8U;
+    uint8_t tmp[8];
+    size_t start = 8U - width;
+    asn1x_oer_err_t err = asn1x_oer_read_bytes(r, &tmp[start], width);
+    if (err != ASN1X_OER_OK) return err;
+    for (size_t i = 0U; i < start; i++) tmp[i] = 0U;
+    uint64_t val = 0U;
+    for (size_t i = 0U; i < 8U; i++) val = (val << 8) | (uint64_t)tmp[i];
+    if (val < lb || val > ub) return ASN1X_OER_ERR_OUT_OF_RANGE;
+    *out = val;
+    return ASN1X_OER_OK;
+}
+
 static inline asn1x_oer_err_t asn1x_oer_write_enum(asn1x_oer_writer_t *w, int64_t val) {
     if (val >= 0 && val <= 127) return asn1x_oer_write_u8(w, (uint8_t)val);
     uint8_t tmp[8];
