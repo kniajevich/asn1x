@@ -307,6 +307,22 @@ impl Parser {
         Ok(())
     }
 
+    fn skip_non_per_constraints(&mut self) -> Result<(), ParseError> {
+        while self.peek().kind == TokenKind::LParen {
+            if self.is_keyword_at(1, "WITH")
+                || self.is_keyword_at(1, "CONSTRAINED")
+                || self.is_keyword_at(1, "ALL")
+                || self.is_keyword_at(1, "PATTERN")
+                || (self.peek_at(1).kind == TokenKind::LParen && self.is_keyword_at(2, "WITH"))
+            {
+                self.skip_balanced(TokenKind::LParen, TokenKind::RParen)?;
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn find_class<'a>(&'a self, local: &'a [InfoObjectClass], name: &str) -> Option<&'a InfoObjectClass> {
         local.iter().find(|c| c.name == name)
             .or_else(|| self.ext_classes.iter().find(|c| c.name == name))
@@ -821,12 +837,17 @@ impl Parser {
         if self.eat_keyword("VisibleString") { let (size, from) = self.parse_string_constraints()?; return Ok(TypeExpr::VisibleString { size, from }); }
         if self.eat_keyword("PrintableString") { let (size, from) = self.parse_string_constraints()?; return Ok(TypeExpr::PrintableString { size, from }); }
         if self.eat_keyword("NumericString") { let (size, from) = self.parse_string_constraints()?; return Ok(TypeExpr::NumericString { size, from }); }
-        if self.eat_keyword("CHOICE") { let (alternatives, extensible, extensions) = self.parse_field_list()?; return Ok(TypeExpr::Choice { alternatives, extensible, extensions }); }
+        if self.eat_keyword("CHOICE") {
+            let (alternatives, extensible, extensions) = self.parse_field_list()?;
+            self.skip_non_per_constraints()?;
+            return Ok(TypeExpr::Choice { alternatives, extensible, extensions });
+        }
         if self.eat_keyword("SEQUENCE") {
             let size = self.parse_size_constraint()?;
             if self.eat_keyword("OF") { return Ok(TypeExpr::SequenceOf { size, element: Box::new(self.parse_type()?) }); }
             if size.is_some() { return Err(self.err("expected `OF` after `SEQUENCE (SIZE ...)`")); }
             let (fields, extensible, extensions) = self.parse_field_list()?;
+            self.skip_non_per_constraints()?;
             return Ok(TypeExpr::Sequence { fields, extensible, extensions });
         }
         if self.eat_keyword("SET") {
@@ -834,6 +855,7 @@ impl Parser {
             if self.eat_keyword("OF") { return Ok(TypeExpr::SetOf { size, element: Box::new(self.parse_type()?) }); }
             if size.is_some() { return Err(self.err("expected `OF` after `SET (SIZE ...)`")); }
             let (fields, extensible, extensions) = self.parse_field_list()?;
+            self.skip_non_per_constraints()?;
             return Ok(TypeExpr::Set { fields, extensible, extensions });
         }
         let name = self.expect_ident()?;
@@ -860,6 +882,7 @@ impl Parser {
             }
             return Ok(TypeExpr::OpenType { class_name: name, field_name, object_set, at_field });
         }
+        self.skip_non_per_constraints()?;
         Ok(TypeExpr::Reference(name))
     }
 }
@@ -1529,5 +1552,12 @@ mod tests {
             }
             other => panic!("expected Sequence, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_with_components_constraint() {
+        let src = "Wc DEFINITIONS AUTOMATIC TAGS ::= BEGIN Payload ::= SEQUENCE { data BOOLEAN OPTIONAL, extra BOOLEAN OPTIONAL, ... } (WITH COMPONENTS { ..., data PRESENT } | WITH COMPONENTS { ..., extra PRESENT }) END";
+        let m = parse_module(src).expect("parse failed");
+        assert_eq!(m.assignments.len(), 1);
     }
 }
