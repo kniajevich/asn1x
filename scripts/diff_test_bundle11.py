@@ -100,6 +100,17 @@ def main():
         py_b11 = compile_pycrate([f_common.read_text(), f_main.read_text()], td / "py_b11.py")
         m_main = py_b11.Bundle11_Main
 
+        # Workaround for pycrate_asn1rt bug in SEQ_OF.__to_per_cont (shared _cont across recursion)
+        tree_ref_asn = """
+        TreeRef DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+        TreeL2 ::= SEQUENCE { label IA5String (SIZE (1..16)), children SEQUENCE (SIZE (0..4)) OF INTEGER (0..0) }
+        TreeL1 ::= SEQUENCE { label IA5String (SIZE (1..16)), children SEQUENCE (SIZE (0..4)) OF TreeL2 }
+        TreeL0 ::= SEQUENCE { label IA5String (SIZE (1..16)), children SEQUENCE (SIZE (0..4)) OF TreeL1 }
+        END
+        """
+        py_tree = compile_pycrate([tree_ref_asn], td / "py_tree.py")
+        m_tree = py_tree.TreeRef
+
         node_val = lambda: {"value": 10, "status": "ok", "next": {"value": 20, "status": "warn", "next": {"value": 30, "status": "fail"}}}
         expr_val = lambda: ("neg", ("neg", ("lit", 42)))
         tree_val = lambda: {"label": "root", "children": [{"label": "c1", "children": []}, {"label": "c2", "children": [{"label": "leaf", "children": []}]}]}
@@ -114,9 +125,9 @@ def main():
             "expr_uper": enc_py(m_main, "Expr", expr_val(), "uper"),
             "expr_aper": enc_py(m_main, "Expr", expr_val(), "aper"),
             "expr_coer": enc_py(m_main, "Expr", expr_val(), "coer"),
-            "tree_uper": enc_py(m_main, "TreeNode", tree_val(), "uper"),
-            "tree_aper": enc_py(m_main, "TreeNode", tree_val(), "aper"),
-            "tree_coer": enc_py(m_main, "TreeNode", tree_val(), "coer"),
+            "tree_uper": enc_py(m_tree, "TreeL0", tree_val(), "uper"),
+            "tree_aper": enc_py(m_tree, "TreeL0", tree_val(), "aper"),
+            "tree_coer": enc_py(m_tree, "TreeL0", tree_val(), "coer"),
             "alpha_uper": enc_py(m_main, "Alpha", alpha_val(), "uper"),
             "alpha_aper": enc_py(m_main, "Alpha", alpha_val(), "aper"),
             "alpha_coer": enc_py(m_main, "Alpha", alpha_val(), "coer"),
