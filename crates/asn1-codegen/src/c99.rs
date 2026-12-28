@@ -278,11 +278,11 @@ fn emit_c_default_assign(out: &mut String, indent: &str, fname: &str, ty: &TypeE
                 let idx = sorted_enum_items(items).iter().position(|(n, _)| n == ident).unwrap_or(0);
                 let _ = writeln!(out, "{indent}*({ptr}) = (uint64_t){idx}U;");
             }
-            TypeExpr::Integer { named, .. } => { let _ = writeln!(out, "{indent}*({ptr}) = (int64_t)({}));", resolve_named_value(named, ident).unwrap_or(0)); }
+            TypeExpr::Integer { named, .. } => { let _ = writeln!(out, "{indent}*({ptr}) = (int64_t)({});", resolve_named_value(named, ident).unwrap_or(0)); }
             TypeExpr::Reference(rname) => match find_assignment(assignments, rname).map(|a| &a.ty) {
                 Some(TypeExpr::Enumerated { extensible: true, .. }) => { let _ = writeln!(out, "{indent}({ptr})->tag = {}_{}; ({ptr})->ext_index = 0U;", to_pascal_case(rname), to_upper_snake(ident)); }
                 Some(TypeExpr::Enumerated { extensible: false, .. }) => { let _ = writeln!(out, "{indent}*({ptr}) = {}_{};", to_pascal_case(rname), to_upper_snake(ident)); }
-                Some(TypeExpr::Integer { named, .. }) => { let _ = writeln!(out, "{indent}*({ptr}) = (int64_t)({}));", resolve_named_value(named, ident).unwrap_or(0)); }
+                Some(TypeExpr::Integer { named, .. }) => { let _ = writeln!(out, "{indent}*({ptr}) = (int64_t)({});", resolve_named_value(named, ident).unwrap_or(0)); }
                 _ => { let _ = writeln!(out, "{indent}*({ptr}) = {}_{};", to_pascal_case(rname), to_upper_snake(ident)); }
             },
             _ => {}
@@ -542,9 +542,9 @@ fn emit_c_seq_funcs(out: &mut String, prefix: &str, fields: &[Field], extensible
     let assignments = &spec.module.assignments;
     let ty_name = format!("{prefix}_t");
     if rctx.use_arena {
-        let _ = writeln!(out, "static inline asn1x_err_t {prefix}_encode_d(const {ty_name} *v, asn1x_bitwriter_t *w, asn1x_rule_t rule, size_t depth) {{\n    asn1x_err_t err = ASN1X_OK; (void)err; (void)depth;\n    if (depth >= ASN1X_MAX_DEPTH) return ASN1X_ERR_TOO_MANY_EXT;");
+        let _ = writeln!(out, "static inline asn1x_err_t {prefix}_encode_d(const {ty_name} *v, asn1x_bitwriter_t *w, asn1x_rule_t rule, size_t depth) {{\n    asn1x_err_t err = ASN1X_OK; (void)err; (void)rule; (void)depth;\n    if (depth >= ASN1X_MAX_DEPTH) return ASN1X_ERR_TOO_MANY_EXT;");
     } else {
-        let _ = writeln!(out, "static inline asn1x_err_t {prefix}_encode(const {ty_name} *v, asn1x_bitwriter_t *w, asn1x_rule_t rule) {{\n    asn1x_err_t err = ASN1X_OK; (void)err;");
+        let _ = writeln!(out, "static inline asn1x_err_t {prefix}_encode(const {ty_name} *v, asn1x_bitwriter_t *w, asn1x_rule_t rule) {{\n    asn1x_err_t err = ASN1X_OK; (void)err; (void)rule;");
     }
     if extensible {
         if extensions.is_empty() { let _ = writeln!(out, "    err = asn1x_write_bit(w, false); if (err != ASN1X_OK) return err;"); }
@@ -600,9 +600,9 @@ fn emit_c_seq_funcs(out: &mut String, prefix: &str, fields: &[Field], extensible
     let _ = writeln!(out, "    return ASN1X_OK;\n}}\n");
     if rctx.use_arena {
         let _ = writeln!(out, "static inline asn1x_err_t {prefix}_encode(const {ty_name} *v, asn1x_bitwriter_t *w, asn1x_rule_t rule) {{ return {prefix}_encode_d(v, w, rule, 0U); }}\n");
-        let _ = writeln!(out, "static inline asn1x_err_t {prefix}_decode_a_body({ty_name} *v, asn1x_bitreader_t *r, asn1x_rule_t rule, {} *arena) {{\n    asn1x_err_t err = ASN1X_OK; (void)err; (void)arena;", rctx.arena_type);
+        let _ = writeln!(out, "static inline asn1x_err_t {prefix}_decode_a_body({ty_name} *v, asn1x_bitreader_t *r, asn1x_rule_t rule, {} *arena) {{\n    asn1x_err_t err = ASN1X_OK; (void)err; (void)rule; (void)arena;", rctx.arena_type);
     } else {
-        let _ = writeln!(out, "static inline asn1x_err_t {prefix}_decode({ty_name} *v, asn1x_bitreader_t *r, asn1x_rule_t rule) {{\n    asn1x_err_t err = ASN1X_OK; (void)err;");
+        let _ = writeln!(out, "static inline asn1x_err_t {prefix}_decode({ty_name} *v, asn1x_bitreader_t *r, asn1x_rule_t rule) {{\n    asn1x_err_t err = ASN1X_OK; (void)err; (void)rule;");
     }
     if extensible { let _ = writeln!(out, "    bool ext_bit = false; err = asn1x_read_bit(r, &ext_bit); if (err != ASN1X_OK) return err;"); }
     for f in fields.iter().filter(|f| f.optional || f.default.is_some()) {
@@ -808,16 +808,16 @@ fn emit_c_assign_funcs(out: &mut String, assign: &Assignment, spec: &Spec, rctx:
             if rctx.use_arena { emit_c_depth_decode_wrapper(out, &prefix, &ty_name, rctx.arena_type); }
         }
         other => {
-            if rctx.use_arena { let _ = writeln!(out, "static inline asn1x_err_t {prefix}_encode_d(const {ty_name} *v, asn1x_bitwriter_t *w, asn1x_rule_t rule, size_t depth) {{\n    asn1x_err_t err = ASN1X_OK; (void)err; (void)depth;\n    if (depth >= ASN1X_MAX_DEPTH) return ASN1X_ERR_TOO_MANY_EXT;"); }
-            else { let _ = writeln!(out, "static inline asn1x_err_t {prefix}_encode(const {ty_name} *v, asn1x_bitwriter_t *w, asn1x_rule_t rule) {{\n    asn1x_err_t err = ASN1X_OK;"); }
+            if rctx.use_arena { let _ = writeln!(out, "static inline asn1x_err_t {prefix}_encode_d(const {ty_name} *v, asn1x_bitwriter_t *w, asn1x_rule_t rule, size_t depth) {{\n    asn1x_err_t err = ASN1X_OK; (void)err; (void)rule; (void)depth;\n    if (depth >= ASN1X_MAX_DEPTH) return ASN1X_ERR_TOO_MANY_EXT;"); }
+            else { let _ = writeln!(out, "static inline asn1x_err_t {prefix}_encode(const {ty_name} *v, asn1x_bitwriter_t *w, asn1x_rule_t rule) {{\n    asn1x_err_t err = ASN1X_OK; (void)err; (void)rule;"); }
             emit_c_encode(out, "    ", other, "v", spec, rctx);
-            let _ = writeln!(out, "    (void)err; return ASN1X_OK;\n}}\n");
+            let _ = writeln!(out, "    return ASN1X_OK;\n}}\n");
             if rctx.use_arena {
                 let _ = writeln!(out, "static inline asn1x_err_t {prefix}_encode(const {ty_name} *v, asn1x_bitwriter_t *w, asn1x_rule_t rule) {{ return {prefix}_encode_d(v, w, rule, 0U); }}\n");
-                let _ = writeln!(out, "static inline asn1x_err_t {prefix}_decode_a_body({ty_name} *v, asn1x_bitreader_t *r, asn1x_rule_t rule, {} *arena) {{\n    asn1x_err_t err = ASN1X_OK; (void)err; (void)arena;", rctx.arena_type);
-            } else { let _ = writeln!(out, "static inline asn1x_err_t {prefix}_decode({ty_name} *v, asn1x_bitreader_t *r, asn1x_rule_t rule) {{\n    asn1x_err_t err = ASN1X_OK;"); }
+                let _ = writeln!(out, "static inline asn1x_err_t {prefix}_decode_a_body({ty_name} *v, asn1x_bitreader_t *r, asn1x_rule_t rule, {} *arena) {{\n    asn1x_err_t err = ASN1X_OK; (void)err; (void)rule; (void)arena;", rctx.arena_type);
+            } else { let _ = writeln!(out, "static inline asn1x_err_t {prefix}_decode({ty_name} *v, asn1x_bitreader_t *r, asn1x_rule_t rule) {{\n    asn1x_err_t err = ASN1X_OK; (void)err; (void)rule;"); }
             emit_c_decode(out, "    ", other, "v", spec, rctx);
-            let _ = writeln!(out, "    (void)err; return ASN1X_OK;\n}}\n");
+            let _ = writeln!(out, "    return ASN1X_OK;\n}}\n");
             if rctx.use_arena { emit_c_depth_decode_wrapper(out, &prefix, &ty_name, rctx.arena_type); }
         }
     }
