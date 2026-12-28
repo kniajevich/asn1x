@@ -281,6 +281,49 @@ static inline asn1x_err_t asn1x_read_constrained_i64(asn1x_bitreader_t *r, asn1x
     return ASN1X_OK;
 }
 
+static inline asn1x_err_t asn1x_write_constrained_u64(asn1x_bitwriter_t *w, asn1x_rule_t rule, uint64_t value, uint64_t lb, uint64_t ub) {
+    if (lb > ub) return ASN1X_ERR_INVALID_CONSTRAINT;
+    if (value < lb || value > ub) return ASN1X_ERR_OUT_OF_RANGE;
+    uint64_t range_m1 = ub - lb;
+    if (range_m1 == 0U) return ASN1X_OK;
+    uint64_t offset = value - lb;
+    if (rule == ASN1X_UPER || range_m1 < 255U) return asn1x_write_bits_u64(w, offset, asn1x_min_bits_u64(range_m1));
+    if (range_m1 == 255U) { asn1x_err_t err = asn1x_align_write(w); return (err != ASN1X_OK) ? err : asn1x_write_bits_u64(w, offset, 8U); }
+    if (range_m1 <= 65535U) { asn1x_err_t err = asn1x_align_write(w); return (err != ASN1X_OK) ? err : asn1x_write_bits_u64(w, offset, 16U); }
+    uint32_t max_octets = (asn1x_min_bits_u64(range_m1) + 7U) / 8U;
+    uint32_t needed = asn1x_min_octets_u64(offset);
+    asn1x_err_t err = asn1x_write_constrained_i64(w, rule, (int64_t)needed, 1, (int64_t)max_octets);
+    if (err != ASN1X_OK) return err;
+    err = asn1x_align_write(w);
+    return (err != ASN1X_OK) ? err : asn1x_write_bits_u64(w, offset, needed * 8U);
+}
+
+static inline asn1x_err_t asn1x_read_constrained_u64(asn1x_bitreader_t *r, asn1x_rule_t rule, uint64_t lb, uint64_t ub, uint64_t *out) {
+    if (lb > ub) return ASN1X_ERR_INVALID_CONSTRAINT;
+    uint64_t range_m1 = ub - lb;
+    if (range_m1 == 0U) { *out = lb; return ASN1X_OK; }
+    uint64_t offset = 0U;
+    asn1x_err_t err = ASN1X_OK;
+    if (rule == ASN1X_UPER || range_m1 < 255U) err = asn1x_read_bits_u64(r, asn1x_min_bits_u64(range_m1), &offset);
+    else if (range_m1 == 255U) { err = asn1x_align_read(r); if (err == ASN1X_OK) err = asn1x_read_bits_u64(r, 8U, &offset); }
+    else if (range_m1 <= 65535U) { err = asn1x_align_read(r); if (err == ASN1X_OK) err = asn1x_read_bits_u64(r, 16U, &offset); }
+    else {
+        uint32_t max_octets = (asn1x_min_bits_u64(range_m1) + 7U) / 8U;
+        int64_t needed_i = 0;
+        err = asn1x_read_constrained_i64(r, rule, 1, (int64_t)max_octets, &needed_i);
+        if (err == ASN1X_OK) err = asn1x_align_read(r);
+        if (err == ASN1X_OK) {
+            uint32_t needed = (uint32_t)needed_i;
+            err = asn1x_read_bits_u64(r, needed * 8U, &offset);
+            if (err == ASN1X_OK && asn1x_min_octets_u64(offset) != needed) return ASN1X_ERR_NON_CANONICAL;
+        }
+    }
+    if (err != ASN1X_OK) return err;
+    if (offset > range_m1) return ASN1X_ERR_OUT_OF_RANGE;
+    *out = lb + offset;
+    return ASN1X_OK;
+}
+
 static inline asn1x_err_t asn1x_write_length_determinant(asn1x_bitwriter_t *w, asn1x_rule_t rule, size_t len) {
     if (rule == ASN1X_APER) { asn1x_err_t err = asn1x_align_write(w); if (err != ASN1X_OK) return err; }
     if (len < 128U) { asn1x_err_t err = asn1x_write_bit(w, false); return (err != ASN1X_OK) ? err : asn1x_write_bits_u64(w, (uint64_t)len, 7U); }
