@@ -647,6 +647,12 @@ impl Parser {
                     self.bump();
                     containing = Some(Box::new(self.parse_type()?));
                     self.expect(TokenKind::RParen)?;
+                } else if self.is_keyword_at(1, "ALL")
+                    || self.is_keyword_at(1, "WITH")
+                    || self.is_keyword_at(1, "CONSTRAINED")
+                    || self.is_keyword_at(1, "PATTERN")
+                {
+                    self.skip_balanced(TokenKind::LParen, TokenKind::RParen)?;
                 } else {
                     break;
                 }
@@ -712,6 +718,14 @@ impl Parser {
                 if from.is_some() { return Err(self.err("duplicate FROM constraint")); }
                 from = Some(self.parse_from_constraint()?);
             } else if self.peek().kind == TokenKind::LParen {
+                if self.is_keyword_at(1, "ALL")
+                    || self.is_keyword_at(1, "WITH")
+                    || self.is_keyword_at(1, "CONSTRAINED")
+                    || self.is_keyword_at(1, "PATTERN")
+                {
+                    self.skip_balanced(TokenKind::LParen, TokenKind::RParen)?;
+                    continue;
+                }
                 self.bump();
                 loop {
                     if self.eat_keyword("SIZE") {
@@ -814,14 +828,19 @@ impl Parser {
             self.skip_balanced(TokenKind::LBracket, TokenKind::RBracket)?;
             let _ = self.eat_keyword("IMPLICIT") || self.eat_keyword("EXPLICIT");
         }
-        if self.eat_keyword("BOOLEAN") { return Ok(TypeExpr::Boolean); }
+        if self.eat_keyword("BOOLEAN") { self.skip_non_per_constraints()?; return Ok(TypeExpr::Boolean); }
         if self.eat_keyword("NULL") { return Ok(TypeExpr::Null); }
         if self.eat_keyword("INTEGER") {
             let named = if self.peek().kind == TokenKind::LBrace { self.parse_named_numbers()?.0 } else { Vec::new() };
             let range = if self.peek().kind == TokenKind::LParen { Some(self.parse_int_range_constraint()?) } else { None };
+            self.skip_non_per_constraints()?;
             return Ok(TypeExpr::Integer { range, named });
         }
-        if self.eat_keyword("ENUMERATED") { let (items, extensible) = self.parse_named_numbers()?; return Ok(TypeExpr::Enumerated { items, extensible }); }
+        if self.eat_keyword("ENUMERATED") {
+            let (items, extensible) = self.parse_named_numbers()?;
+            self.skip_non_per_constraints()?;
+            return Ok(TypeExpr::Enumerated { items, extensible });
+        }
         if self.eat_keyword("OCTET") {
             self.expect_keyword("STRING")?;
             let (size, containing) = self.parse_octet_or_bit_constraints()?;
@@ -840,7 +859,7 @@ impl Parser {
             });
         }
         if self.eat_keyword("IA5String") { let (size, from) = self.parse_string_constraints()?; return Ok(TypeExpr::Ia5String { size, from }); }
-        if self.eat_keyword("UTF8String") { return Ok(TypeExpr::Utf8String { size: self.parse_size_constraint()? }); }
+        if self.eat_keyword("UTF8String") { let size = self.parse_size_constraint()?; self.skip_non_per_constraints()?; return Ok(TypeExpr::Utf8String { size }); }
         if self.eat_keyword("VisibleString") { let (size, from) = self.parse_string_constraints()?; return Ok(TypeExpr::VisibleString { size, from }); }
         if self.eat_keyword("PrintableString") { let (size, from) = self.parse_string_constraints()?; return Ok(TypeExpr::PrintableString { size, from }); }
         if self.eat_keyword("NumericString") { let (size, from) = self.parse_string_constraints()?; return Ok(TypeExpr::NumericString { size, from }); }
@@ -851,7 +870,11 @@ impl Parser {
         }
         if self.eat_keyword("SEQUENCE") {
             let size = self.parse_size_constraint()?;
-            if self.eat_keyword("OF") { return Ok(TypeExpr::SequenceOf { size, element: Box::new(self.parse_type()?) }); }
+            if self.eat_keyword("OF") {
+                let element = Box::new(self.parse_type()?);
+                self.skip_non_per_constraints()?;
+                return Ok(TypeExpr::SequenceOf { size, element });
+            }
             if size.is_some() { return Err(self.err("expected `OF` after `SEQUENCE (SIZE ...)`")); }
             let (fields, extensible, extensions) = self.parse_field_list()?;
             self.skip_non_per_constraints()?;
@@ -859,7 +882,11 @@ impl Parser {
         }
         if self.eat_keyword("SET") {
             let size = self.parse_size_constraint()?;
-            if self.eat_keyword("OF") { return Ok(TypeExpr::SetOf { size, element: Box::new(self.parse_type()?) }); }
+            if self.eat_keyword("OF") {
+                let element = Box::new(self.parse_type()?);
+                self.skip_non_per_constraints()?;
+                return Ok(TypeExpr::SetOf { size, element });
+            }
             if size.is_some() { return Err(self.err("expected `OF` after `SET (SIZE ...)`")); }
             let (fields, extensible, extensions) = self.parse_field_list()?;
             self.skip_non_per_constraints()?;
@@ -1566,5 +1593,12 @@ mod tests {
         let src = "Wc DEFINITIONS AUTOMATIC TAGS ::= BEGIN Uint8 ::= INTEGER (0..255) Payload ::= SEQUENCE { ver Uint8(3), data BOOLEAN OPTIONAL, extra BOOLEAN OPTIONAL, ... } (WITH COMPONENTS { ..., data PRESENT } | WITH COMPONENTS { ..., extra PRESENT }) END";
         let m = parse_module(src).expect("parse failed");
         assert_eq!(m.assignments.len(), 2);
+    }
+
+    #[test]
+    fn parses_bit_string_all_except_constraint() {
+        let src = "Ae DEFINITIONS AUTOMATIC TAGS ::= BEGIN EndEntityType ::= BIT STRING { app (0), enrol (1) } (SIZE (8)) (ALL EXCEPT {}) END";
+        let m = parse_module(src).expect("parse failed");
+        assert!(matches!(&m.assignments[0].ty, TypeExpr::BitString { size: Some(r), named } if r.min == 8 && r.max == 8 && named.len() == 2));
     }
 }
