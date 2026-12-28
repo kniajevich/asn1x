@@ -45,3 +45,15 @@ jobs:
         run: python3 scripts/diff_test_bundle11.py
       - name: Run throughput and footprint benchmark (Rust + C99 vs pycrate)
         run: python3 scripts/bench.py --iters 100000 --py-iters 5000
+
+  real-specs-probe:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Probe unmodified ETSI ITS & IEEE 1609.2 specs
+        run: python3 scripts/probe_real_specs.py
