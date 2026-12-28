@@ -159,7 +159,13 @@ def parse_csv_rows(stdout: str) -> list[dict]:
     return rows
 
 
-def fmt_ops(ns: float) -> str:
+def fmt_ns(ns: float | None) -> str:
+    return f"{ns:.1f}" if ns is not None else "N/A"
+
+
+def fmt_ops(ns: float | None) -> str:
+    if ns is None:
+        return "N/A"
     return f"{1e9 / ns:,.0f}" if ns > 0 else "inf"
 
 
@@ -186,15 +192,17 @@ def main() -> int:
         "namedFlags": trim_named_bits(0b1010, 4), "label": "V2X-OK",
         "note": note_bytes.decode("utf-8"), "payload": b"hello-v2x",
     }
+    # Use non-empty NamedBitList (0b1, 1) to avoid pycrate from_coer crash on get_uint(0).
     s2 = {
         "stationId": 65535, "active": False, "stationType": "bus",
         "shortTag": bytes([0, 0xFF]), "deviceId": bytes([0xCA, 0xFE, 0xBA, 0xBE]),
-        "tag8": (0, 8), "mask20": (1, 20), "flags": (1, 1), "namedFlags": (0, 0),
+        "tag8": (0, 8), "mask20": (1, 20), "flags": (1, 1), "namedFlags": (0b1, 1),
         "label": "A", "payload": bytes([0xAA]),
     }
     msg = {"version": 3, "body": ("alert", s1), "extra": [s2]}
 
     rows: list[dict] = []
+    notes: list[str] = []
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = pathlib.Path(tmp)
         py_mod_path = tmp_path / "sample_its_pycrate.py"
@@ -223,12 +231,16 @@ def main() -> int:
                 last_enc = getattr(msg_obj, enc_fn)()
             enc_ns = (time.perf_counter_ns() - t0) / py_iters
             assert last_enc == ref_bytes, f"pycrate {rule} encode changed output"
-            for _ in range(max(10, py_iters // 10)):
-                getattr(msg_obj, dec_fn)(ref_bytes)
-            t0 = time.perf_counter_ns()
-            for _ in range(py_iters):
-                getattr(msg_obj, dec_fn)(ref_bytes)
-            dec_ns = (time.perf_counter_ns() - t0) / py_iters
+            dec_ns: float | None = None
+            try:
+                for _ in range(max(10, py_iters // 10)):
+                    getattr(msg_obj, dec_fn)(ref_bytes)
+                t0 = time.perf_counter_ns()
+                for _ in range(py_iters):
+                    getattr(msg_obj, dec_fn)(ref_bytes)
+                dec_ns = (time.perf_counter_ns() - t0) / py_iters
+            except Exception as exc:
+                notes.append(f"pycrate {rule} decode failed ({type(exc).__name__}: {exc})")
             rows.append({
                 "rule": rule, "impl": "pycrate (Python)", "enc_ns": enc_ns,
                 "dec_ns": dec_ns, "wire_len": len(ref_bytes), "struct_sz": 0,
@@ -265,7 +277,7 @@ def main() -> int:
             f"    let msg = {rust_msg};\n"
             f"    bench_rule(\"UPER\", EncodingRule::Uper, &msg, {bytes_rs_slice(refs['UPER'])});\n"
             f"    bench_rule(\"APER\", EncodingRule::Aper, &msg, {bytes_rs_slice(refs['APER'])});\n"
-            "}}\n",
+            "}\n",
             encoding="utf-8",
         )
         out_rp = subprocess.check_output(["cargo", "run", "--release", "--quiet"], cwd=rust_per_dir, text=True)
@@ -411,7 +423,7 @@ def main() -> int:
     impl_order = {"asn1x C99": 0, "asn1x Rust": 1, "pycrate (Python)": 2}
     for r in sorted(rows, key=lambda x: (order[x["rule"]], impl_order[x["impl"]])):
         ssz = str(r["struct_sz"]) if r["struct_sz"] else "-"
-        print(f"| {r['rule']} | {r['impl']} | {r['enc_ns']:.1f} | {fmt_ops(r['enc_ns'])} | {r['dec_ns']:.1f} | {fmt_ops(r['dec_ns'])} | {r['wire_len']} | {ssz} |")
+        print(f"| {r['rule']} | {r['impl']} | {fmt_ns(r['enc_ns'])} | {fmt_ops(r['enc_ns'])} | {fmt_ns(r['dec_ns'])} | {fmt_ops(r['dec_ns'])} | {r['wire_len']} | {ssz} |")
     print()
     print("### Code Size Footprint")
     print(f"- `runtime/c/asn1x_per.h`: {C_PER_RT.stat().st_size:,} B")
@@ -425,6 +437,8 @@ def main() -> int:
         print(f"- C99 PER codec `.text` (`gcc -std=c99 -Os -c`): {per_text:,} B")
     if oer_text is not None:
         print(f"- C99 COER codec `.text` (`gcc -std=c99 -Os -c`): {oer_text:,} B")
+    for note in notes:
+        print(f"NOTE: {note}")
     return 0
 
 
