@@ -32,6 +32,10 @@ fn to_snake_case(name: &str) -> String {
 fn to_upper_snake(name: &str) -> String { to_snake_case(name).to_ascii_uppercase() }
 fn c_type_name(name: &str) -> String { format!("{}_t", to_pascal_case(name)) }
 
+fn is_u64_int_range(r: &IntRange) -> bool {
+    !r.extensible && r.min >= 0 && r.max > i64::MAX as i128 && r.max <= u64::MAX as i128
+}
+
 struct CRecCtx<'a> {
     owner: &'a str,
     rec: &'a RecursionInfo,
@@ -93,10 +97,25 @@ fn resolve_effective_type<'a>(ty: &'a TypeExpr, spec: &'a Spec) -> &'a TypeExpr 
     }
 }
 
+fn resolve_is_bit_string(ty: &TypeExpr, assignments: &[Assignment]) -> bool {
+    let mut cur = ty;
+    for _ in 0..32 {
+        match cur {
+            TypeExpr::BitString { .. } => return true,
+            TypeExpr::Reference(rname) => {
+                if let Some(a) = find_assignment(assignments, rname) { cur = &a.ty; } else { return false; }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
 fn c_field_type(ty: &TypeExpr) -> String {
     match ty {
         TypeExpr::Boolean => "bool".to_owned(),
         TypeExpr::Null => "uint8_t".to_owned(),
+        TypeExpr::Integer { range: Some(r), .. } if is_u64_int_range(r) => "uint64_t".to_owned(),
         TypeExpr::Integer { .. } => "int64_t".to_owned(),
         TypeExpr::Enumerated { .. } => "uint64_t".to_owned(),
         TypeExpr::OctetString { size } => format!("struct {{ uint8_t data[{}]; size_t len; }}", size.as_ref().map(|r| r.max).unwrap_or(256)),
@@ -228,6 +247,28 @@ fn c_key_eq_expr(kv: &ObjectFieldVal, key_ty: &TypeExpr, key_ptr: &str, spec: &S
     }
 }
 
+fn emit_c_bytes_default_check(out: &mut String, indent: &str, fname: &str, bytes: &[u8], is_bit: bool, bit_len: usize, ptr: &str) {
+    let lf = if is_bit { "bit_len" } else { "len" };
+    let lv = if is_bit { bit_len } else { bytes.len() };
+    let _ = writeln!(out, "{indent}bool is_def_{fname} = (({ptr})->{lf} == {lv}U);");
+    if !bytes.is_empty() {
+        let _ = writeln!(out, "{indent}static const uint8_t def_{fname}[{}] = {{ {} }};", bytes.len(), c_alpha_bytes(bytes));
+        let _ = writeln!(out, "{indent}if (is_def_{fname}) {{ for (size_t di = 0U; di < {}U; di++) {{ if (({ptr})->data[di] != def_{fname}[di]) {{ is_def_{fname} = false; break; }} }} }}", bytes.len());
+    }
+}
+
+fn emit_c_bytes_default_assign(out: &mut String, indent: &str, fname: &str, bytes: &[u8], is_bit: bool, bit_len: usize, ptr: &str) {
+    let lf = if is_bit { "bit_len" } else { "len" };
+    let lv = if is_bit { bit_len } else { bytes.len() };
+    if bytes.is_empty() {
+        let _ = writeln!(out, "{indent}({ptr})->{lf} = {lv}U;");
+    } else {
+        let _ = writeln!(out, "{indent}static const uint8_t def_{fname}[{}] = {{ {} }};", bytes.len(), c_alpha_bytes(bytes));
+        let _ = writeln!(out, "{indent}if (sizeof(({ptr})->data) < {}U) return ASN1X_ERR_BUF_TOO_SMALL;", bytes.len());
+        let _ = writeln!(out, "{indent}for (size_t di = 0U; di < {}U; di++) {{ ({ptr})->data[di] = def_{fname}[di]; }} ({ptr})->{lf} = {lv}U;", bytes.len());
+    }
+}
+
 fn emit_c_default_check(out: &mut String, indent: &str, fname: &str, ty: &TypeExpr, def: &DefaultValue, ptr: &str, assignments: &[Assignment]) {
     match def {
         DefaultValue::Bool(b) => { let _ = writeln!(out, "{indent}bool is_def_{fname} = (*({ptr}) == {});", if *b { "true" } else { "false" }); }
@@ -242,6 +283,8 @@ fn emit_c_default_check(out: &mut String, indent: &str, fname: &str, ty: &TypeEx
                 let _ = writeln!(out, "{indent}if (is_def_{fname}) {{ for (size_t di = 0U; di < {}U; di++) {{ if (({ptr})->data[di] != def_{fname}[di]) {{ is_def_{fname} = false; break; }} }} }}", bytes.len());
             }
         }
+        DefaultValue::HexBytes(bytes) => emit_c_bytes_default_check(out, indent, fname, bytes, resolve_is_bit_string(ty, assignments), bytes.len() * 8, ptr),
+        DefaultValue::BitString { bytes, bit_len } => emit_c_bytes_default_check(out, indent, fname, bytes, resolve_is_bit_string(ty, assignments), *bit_len, ptr),
         DefaultValue::Ident(ident) => match ty {
             TypeExpr::Enumerated { items, .. } => {
                 let idx = sorted_enum_items(items).iter().position(|(n, _)| n == ident).unwrap_or(0);
@@ -273,6 +316,8 @@ fn emit_c_default_assign(out: &mut String, indent: &str, fname: &str, ty: &TypeE
                 let _ = writeln!(out, "{indent}for (size_t di = 0U; di < {}U; di++) {{ ({ptr})->data[di] = def_{fname}[di]; }} ({ptr})->len = {}U;", bytes.len(), bytes.len());
             }
         }
+        DefaultValue::HexBytes(bytes) => emit_c_bytes_default_assign(out, indent, fname, bytes, resolve_is_bit_string(ty, assignments), bytes.len() * 8, ptr),
+        DefaultValue::BitString { bytes, bit_len } => emit_c_bytes_default_assign(out, indent, fname, bytes, resolve_is_bit_string(ty, assignments), *bit_len, ptr),
         DefaultValue::Ident(ident) => match ty {
             TypeExpr::Enumerated { items, .. } => {
                 let idx = sorted_enum_items(items).iter().position(|(n, _)| n == ident).unwrap_or(0);
@@ -302,6 +347,9 @@ fn emit_c_encode(out: &mut String, indent: &str, ty: &TypeExpr, ptr: &str, spec:
     match ty {
         TypeExpr::Boolean => { let _ = writeln!(out, "{indent}err = asn1x_write_bit(w, *({ptr})); if (err != ASN1X_OK) return err;"); }
         TypeExpr::Null => { let _ = writeln!(out, "{indent}(void)({ptr});"); }
+        TypeExpr::Integer { range: Some(r), .. } if is_u64_int_range(r) => {
+            let _ = writeln!(out, "{indent}err = asn1x_write_constrained_u64(w, rule, *({ptr}), (uint64_t){}ULL, (uint64_t){}ULL); if (err != ASN1X_OK) return err;", r.min, r.max);
+        }
         TypeExpr::Integer { range: Some(r), .. } => {
             let func = if r.extensible { "asn1x_write_extensible_constrained_i64" } else { "asn1x_write_constrained_i64" };
             let _ = writeln!(out, "{indent}err = {func}(w, rule, *({ptr}), (int64_t){}, (int64_t){}); if (err != ASN1X_OK) return err;", r.min, r.max);
@@ -367,6 +415,9 @@ fn emit_c_decode(out: &mut String, indent: &str, ty: &TypeExpr, ptr: &str, spec:
     match ty {
         TypeExpr::Boolean => { let _ = writeln!(out, "{indent}err = asn1x_read_bit(r, {ptr}); if (err != ASN1X_OK) return err;"); }
         TypeExpr::Null => { let _ = writeln!(out, "{indent}(void)({ptr});"); }
+        TypeExpr::Integer { range: Some(r), .. } if is_u64_int_range(r) => {
+            let _ = writeln!(out, "{indent}err = asn1x_read_constrained_u64(r, rule, (uint64_t){}ULL, (uint64_t){}ULL, {ptr}); if (err != ASN1X_OK) return err;", r.min, r.max);
+        }
         TypeExpr::Integer { range: Some(r), .. } => {
             let func = if r.extensible { "asn1x_read_extensible_constrained_i64" } else { "asn1x_read_constrained_i64" };
             let _ = writeln!(out, "{indent}err = {func}(r, rule, (int64_t){}, (int64_t){}, {ptr}); if (err != ASN1X_OK) return err;", r.min, r.max);
