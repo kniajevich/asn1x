@@ -394,6 +394,16 @@ fn main() {{
         (td / "denm_per.h").write_text(c_denm_per)
         (td / "denm_oer.h").write_text(c_denm_oer)
 
+        ccm_oer_is_struct = (
+            "} CurvatureCalculationMode_oer_t;" in c_cam_oer
+            and "ext_index" in c_cam_oer.split("} CurvatureCalculationMode_oer_t;")[0][-160:]
+        )
+        ccm_oer_assign = (
+            "    camo.cam.cam_parameters.high_frequency_container.u.basic_vehicle_container_high_frequency.curvature_calculation_mode.tag = CurvatureCalculationMode_OER_YAW_RATE_USED;"
+            if ccm_oer_is_struct
+            else "    camo.cam.cam_parameters.high_frequency_container.u.basic_vehicle_container_high_frequency.curvature_calculation_mode = CurvatureCalculationMode_OER_YAW_RATE_USED;"
+        )
+
         c_cam = "\n".join([
             '#include <stdint.h>',
             '#include <stdio.h>',
@@ -429,7 +439,7 @@ fn main() {{
             '    cam.cam.cam_parameters.high_frequency_container.u.basic_vehicle_container_high_frequency.longitudinal_acceleration.longitudinal_acceleration_confidence = 1;',
             '    cam.cam.cam_parameters.high_frequency_container.u.basic_vehicle_container_high_frequency.curvature.curvature_value = 0;',
             '    cam.cam.cam_parameters.high_frequency_container.u.basic_vehicle_container_high_frequency.curvature.curvature_confidence = CurvatureConfidence_ONE_PER_METER_0_00002;',
-            '    cam.cam.cam_parameters.high_frequency_container.u.basic_vehicle_container_high_frequency.curvature_calculation_mode = CurvatureCalculationMode_YAW_RATE_USED;',
+            '    cam.cam.cam_parameters.high_frequency_container.u.basic_vehicle_container_high_frequency.curvature_calculation_mode.tag = CurvatureCalculationMode_YAW_RATE_USED;',
             '    cam.cam.cam_parameters.high_frequency_container.u.basic_vehicle_container_high_frequency.yaw_rate.yaw_rate_value = 0;',
             '    cam.cam.cam_parameters.high_frequency_container.u.basic_vehicle_container_high_frequency.yaw_rate.yaw_rate_confidence = YawRateConfidence_DEG_SEC_000_01;',
             '    cam.cam.cam_parameters.high_frequency_container.u.basic_vehicle_container_high_frequency.has_acceleration_control = true;',
@@ -466,7 +476,7 @@ fn main() {{
             '    camo.cam.cam_parameters.high_frequency_container.u.basic_vehicle_container_high_frequency.longitudinal_acceleration.longitudinal_acceleration_confidence = 1;',
             '    camo.cam.cam_parameters.high_frequency_container.u.basic_vehicle_container_high_frequency.curvature.curvature_value = 0;',
             '    camo.cam.cam_parameters.high_frequency_container.u.basic_vehicle_container_high_frequency.curvature.curvature_confidence = CurvatureConfidence_OER_ONE_PER_METER_0_00002;',
-            '    camo.cam.cam_parameters.high_frequency_container.u.basic_vehicle_container_high_frequency.curvature_calculation_mode = CurvatureCalculationMode_OER_YAW_RATE_USED;',
+            ccm_oer_assign,
             '    camo.cam.cam_parameters.high_frequency_container.u.basic_vehicle_container_high_frequency.yaw_rate.yaw_rate_value = 0;',
             '    camo.cam.cam_parameters.high_frequency_container.u.basic_vehicle_container_high_frequency.yaw_rate.yaw_rate_confidence = YawRateConfidence_OER_DEG_SEC_000_01;',
             '    camo.cam.cam_parameters.high_frequency_container.u.basic_vehicle_container_high_frequency.has_acceleration_control = true;',
