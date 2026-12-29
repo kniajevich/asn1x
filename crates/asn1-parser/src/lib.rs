@@ -1,4 +1,4 @@
-//! Lexer, recursive-descent parser, and multi-file IMPORTS resolver for ITU-T X.680 / X.681 / X.682 ASN.1.
+//! Lexer, recursive-descent parser, and multi-file IMPORTS resolver for ITU-T X.680 / X.681 / X.682 / X.683 ASN.1.
 
 use asn1_ast::{
     Assignment, ClassField, DefaultValue, ExtItem, Field, ImportGroup, InfoObject,
@@ -46,6 +46,7 @@ enum TokenKind {
     HexStr(String),
     BinStr(String),
     Assign,
+    Colon,
     LBrace,
     RBrace,
     LParen,
@@ -68,6 +69,12 @@ enum TokenKind {
 
 #[derive(Debug, Clone)]
 struct Token { kind: TokenKind, line: usize, col: usize }
+
+#[derive(Debug, Clone)]
+struct ParamTemplate {
+    params: Vec<String>,
+    body: Vec<Token>,
+}
 
 fn parse_hex_str_bytes(hex: &str) -> Vec<u8> {
     let digits = hex.as_bytes();
@@ -171,6 +178,7 @@ impl<'a> Lexer<'a> {
                 b':' if self.peek_at(1) == Some(b':') && self.peek_at(2) == Some(b'=') => {
                     self.bump(); self.bump(); self.bump(); TokenKind::Assign
                 }
+                b':' => { self.bump(); TokenKind::Colon }
                 b'.' if self.peek_at(1) == Some(b'.') && self.peek_at(2) == Some(b'.') => {
                     self.bump(); self.bump(); self.bump(); TokenKind::Ellipsis
                 }
@@ -253,12 +261,66 @@ impl<'a> Lexer<'a> {
 
 const COMP_OF_PREFIX: &str = "__components_of__";
 
+fn mangle_param_name(base: &str, args: &[Vec<Token>]) -> String {
+    let mut out = base.to_owned();
+    for arg in args {
+        let mut part = String::new();
+        for t in arg {
+            match &t.kind {
+                TokenKind::Ident(s) => {
+                    if !part.is_empty() { part.push('_'); }
+                    part.push_str(s);
+                }
+                TokenKind::Number(n) => {
+                    if !part.is_empty() { part.push('_'); }
+                    part.push_str(&n.to_string());
+                }
+                _ => {}
+            }
+        }
+        if !part.is_empty() {
+            out.push('-');
+            out.push_str(&part);
+        }
+    }
+    out
+}
+
+fn substitute_param_tokens(body: &[Token], params: &[String], args: &[Vec<Token>]) -> Vec<Token> {
+    let mut map: HashMap<&str, &[Token]> = HashMap::new();
+    for (p, a) in params.iter().zip(args.iter()) {
+        let mut trimmed = a.as_slice();
+        if trimmed.len() >= 2
+            && trimmed.first().is_some_and(|t| t.kind == TokenKind::LBrace)
+            && trimmed.last().is_some_and(|t| t.kind == TokenKind::RBrace)
+        {
+            trimmed = &trimmed[1..trimmed.len() - 1];
+        }
+        map.insert(p.as_str(), trimmed);
+    }
+    let mut out = Vec::with_capacity(body.len());
+    for tok in body {
+        if let TokenKind::Ident(s) = &tok.kind {
+            if let Some(rep) = map.get(s.as_str()) {
+                out.extend_from_slice(rep);
+                continue;
+            }
+        }
+        out.push(tok.clone());
+    }
+    out.push(Token { kind: TokenKind::Eof, line: 0, col: 0 });
+    out
+}
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     ext_classes: Vec<InfoObjectClass>,
     ext_constants: HashMap<String, i128>,
     local_constants: HashMap<String, i128>,
+    param_templates: HashMap<String, ParamTemplate>,
+    pending_insts: Vec<(String, String, Vec<Vec<Token>>)>,
+    emitted_insts: HashSet<String>,
 }
 
 impl Parser {
@@ -269,16 +331,27 @@ impl Parser {
             ext_classes: Vec::new(),
             ext_constants: HashMap::new(),
             local_constants: HashMap::new(),
+            param_templates: HashMap::new(),
+            pending_insts: Vec::new(),
+            emitted_insts: HashSet::new(),
         }
     }
 
-    fn with_context(tokens: Vec<Token>, ext_classes: &[InfoObjectClass], ext_constants: &[(String, i128)]) -> Self {
+    fn with_context(
+        tokens: Vec<Token>,
+        ext_classes: &[InfoObjectClass],
+        ext_constants: &[(String, i128)],
+        ext_templates: &HashMap<String, ParamTemplate>,
+    ) -> Self {
         Self {
             tokens,
             pos: 0,
             ext_classes: ext_classes.to_vec(),
             ext_constants: ext_constants.iter().cloned().collect(),
             local_constants: HashMap::new(),
+            param_templates: ext_templates.clone(),
+            pending_insts: Vec::new(),
+            emitted_insts: HashSet::new(),
         }
     }
 
@@ -335,6 +408,57 @@ impl Parser {
         }
         if depth != 0 { return Err(self.err(format!("unclosed {open:?}"))); }
         Ok(())
+    }
+
+    fn parse_param_formals(&mut self) -> Result<Vec<String>, ParseError> {
+        self.expect(TokenKind::LBrace)?;
+        let mut params = Vec::new();
+        let mut cur_last_ident: Option<String> = None;
+        let mut depth = 0usize;
+        while self.peek().kind != TokenKind::Eof {
+            match self.peek().kind.clone() {
+                TokenKind::LBrace => { depth += 1; self.bump(); }
+                TokenKind::RBrace if depth == 0 => {
+                    self.bump();
+                    if let Some(p) = cur_last_ident.take() { params.push(p); }
+                    break;
+                }
+                TokenKind::RBrace => { depth -= 1; self.bump(); }
+                TokenKind::Comma if depth == 0 => {
+                    self.bump();
+                    if let Some(p) = cur_last_ident.take() { params.push(p); }
+                }
+                TokenKind::Ident(s) if depth == 0 => {
+                    cur_last_ident = Some(s);
+                    self.bump();
+                }
+                _ => { self.bump(); }
+            }
+        }
+        Ok(params)
+    }
+
+    fn parse_param_actuals(&mut self) -> Result<Vec<Vec<Token>>, ParseError> {
+        self.expect(TokenKind::LBrace)?;
+        let mut args = Vec::new();
+        let mut cur = Vec::new();
+        let mut depth = 0usize;
+        while self.peek().kind != TokenKind::Eof {
+            let t = self.bump();
+            match t.kind {
+                TokenKind::LBrace => { depth += 1; cur.push(t); }
+                TokenKind::RBrace if depth == 0 => {
+                    if !cur.is_empty() { args.push(cur); }
+                    break;
+                }
+                TokenKind::RBrace => { depth -= 1; cur.push(t); }
+                TokenKind::Comma if depth == 0 => {
+                    if !cur.is_empty() { args.push(std::mem::take(&mut cur)); }
+                }
+                _ => cur.push(t),
+            }
+        }
+        Ok(args)
     }
 
     fn skip_non_per_constraints(&mut self) -> Result<(), ParseError> {
@@ -583,6 +707,27 @@ impl Parser {
         Ok(imports)
     }
 
+    fn drain_pending_instantiations(&mut self, assignments: &mut Vec<Assignment>) -> Result<(), ParseError> {
+        let mut guard = 0usize;
+        while let Some((mangled, base_name, args)) = self.pending_insts.pop() {
+            guard += 1;
+            if guard > 256 { break; }
+            let Some(tpl) = self.param_templates.get(&base_name).cloned() else {
+                continue;
+            };
+            let sub_tokens = substitute_param_tokens(&tpl.body, &tpl.params, &args);
+            let saved_tokens = std::mem::replace(&mut self.tokens, sub_tokens);
+            let saved_pos = self.pos;
+            self.pos = 0;
+            let parsed_ty = self.parse_type();
+            self.tokens = saved_tokens;
+            self.pos = saved_pos;
+            let ty = parsed_ty?;
+            assignments.push(Assignment { name: mangled, ty });
+        }
+        Ok(())
+    }
+
     fn parse_spec_inner(&mut self) -> Result<Spec, ParseError> {
         self.local_constants.clear();
         let name = self.expect_ident()?;
@@ -613,7 +758,15 @@ impl Parser {
         let mut object_sets = Vec::new();
         while !self.is_keyword("END") && self.peek().kind != TokenKind::Eof {
             let item_name = self.expect_ident()?;
-            if self.peek().kind == TokenKind::Assign {
+            if self.peek().kind == TokenKind::LBrace {
+                let params = self.parse_param_formals()?;
+                self.expect(TokenKind::Assign)?;
+                let start_pos = self.pos;
+                let _ = self.parse_type()?;
+                let end_pos = self.pos;
+                let body = self.tokens[start_pos..end_pos].to_vec();
+                self.param_templates.insert(item_name, ParamTemplate { params, body });
+            } else if self.peek().kind == TokenKind::Assign {
                 self.bump();
                 if self.eat_keyword("CLASS") {
                     classes.push(self.parse_class_def(item_name)?);
@@ -643,6 +796,7 @@ impl Parser {
             }
         }
         self.expect_keyword("END")?;
+        self.drain_pending_instantiations(&mut assignments)?;
         Ok(Spec {
             module: Module { name, tagging, extensibility_implied, imports, assignments },
             classes,
@@ -1035,6 +1189,15 @@ impl Parser {
             }
             return Ok(TypeExpr::OpenType { class_name: name, field_name, object_set, at_field });
         }
+        if self.peek().kind == TokenKind::LBrace {
+            let args = self.parse_param_actuals()?;
+            let mangled = mangle_param_name(&name, &args);
+            if self.emitted_insts.insert(mangled.clone()) {
+                self.pending_insts.push((mangled.clone(), name, args));
+            }
+            self.skip_ref_constraints()?;
+            return Ok(TypeExpr::Reference(mangled));
+        }
         self.skip_ref_constraints()?;
         Ok(TypeExpr::Reference(name))
     }
@@ -1157,6 +1320,7 @@ struct PreScanResult {
     classes: Vec<InfoObjectClass>,
     constants: Vec<(String, i128)>,
     const_names_by_module: HashMap<String, Vec<String>>,
+    templates: HashMap<String, ParamTemplate>,
 }
 
 fn extract_module_headers(tokens: &[Token]) -> Vec<(String, Vec<ImportGroup>)> {
@@ -1193,6 +1357,7 @@ fn prescan_tokens(tokens: &[Token]) -> PreScanResult {
     let mut classes = Vec::new();
     let mut constants = Vec::new();
     let mut const_names_by_module: HashMap<String, Vec<String>> = HashMap::new();
+    let mut templates: HashMap<String, ParamTemplate> = HashMap::new();
     while p.peek().kind != TokenKind::Eof {
         let TokenKind::Ident(mod_name) = p.peek().kind.clone() else { p.bump(); continue; };
         p.bump();
@@ -1219,6 +1384,22 @@ fn prescan_tokens(tokens: &[Token]) -> PreScanResult {
                         classes.push(cls);
                     }
                 }
+                TokenKind::Ident(item_name) if p.peek_at(1).kind == TokenKind::LBrace => {
+                    let saved = p.pos;
+                    p.bump();
+                    if let Ok(params) = p.parse_param_formals() {
+                        if p.peek().kind == TokenKind::Assign {
+                            p.bump();
+                            let start_pos = p.pos;
+                            if p.parse_type().is_ok() {
+                                let body = p.tokens[start_pos..p.pos].to_vec();
+                                templates.insert(item_name, ParamTemplate { params, body });
+                                continue;
+                            }
+                        }
+                    }
+                    p.pos = saved + 1;
+                }
                 TokenKind::Ident(item_name) if p.is_keyword_at(1, "INTEGER") && p.peek_at(2).kind == TokenKind::Assign => {
                     if let TokenKind::Number(n) = p.peek_at(3).kind {
                         p.bump(); p.bump(); p.bump(); p.bump();
@@ -1237,7 +1418,7 @@ fn prescan_tokens(tokens: &[Token]) -> PreScanResult {
         }
         let _ = p.eat_keyword("END");
     }
-    PreScanResult { classes, constants, const_names_by_module }
+    PreScanResult { classes, constants, const_names_by_module, templates }
 }
 
 pub fn parse_specs_with_context(
@@ -1245,13 +1426,25 @@ pub fn parse_specs_with_context(
     ext_classes: &[InfoObjectClass],
     ext_constants: &[(String, i128)],
 ) -> Result<Vec<Spec>, ParseError> {
+    let empty_tpl = HashMap::new();
+    parse_specs_with_full_context(input, ext_classes, ext_constants, &empty_tpl)
+}
+
+fn parse_specs_with_full_context(
+    input: &str,
+    ext_classes: &[InfoObjectClass],
+    ext_constants: &[(String, i128)],
+    ext_templates: &HashMap<String, ParamTemplate>,
+) -> Result<Vec<Spec>, ParseError> {
     let tokens = Lexer::new(input).tokenize()?;
     let pre = prescan_tokens(&tokens);
     let mut merged_classes = ext_classes.to_vec();
     merged_classes.extend(pre.classes);
     let mut merged_consts = ext_constants.to_vec();
     merged_consts.extend(pre.constants);
-    let mut parser = Parser::with_context(tokens, &merged_classes, &merged_consts);
+    let mut merged_tpls = ext_templates.clone();
+    merged_tpls.extend(pre.templates);
+    let mut parser = Parser::with_context(tokens, &merged_classes, &merged_consts, &merged_tpls);
     let mut specs = Vec::new();
     while parser.peek().kind != TokenKind::Eof {
         specs.push(parser.parse_spec_inner()?);
@@ -1304,12 +1497,13 @@ fn collect_type_refs(ty: &TypeExpr, types: &mut HashSet<String>, classes: &mut H
     }
 }
 
-fn module_exports_symbol(spec: &Spec, const_names: &[String], sym: &str) -> bool {
+fn module_exports_symbol(spec: &Spec, const_names: &[String], tpl_names: &HashSet<String>, sym: &str) -> bool {
     spec.module.assignments.iter().any(|a| a.name == sym)
         || spec.classes.iter().any(|c| c.name == sym)
         || spec.objects.iter().any(|o| o.name == sym)
         || spec.object_sets.iter().any(|os| os.name == sym)
         || const_names.iter().any(|c| c == sym)
+        || tpl_names.contains(sym)
 }
 
 fn resolve_loaded_sources(
@@ -1356,6 +1550,7 @@ fn resolve_loaded_sources(
     let mut all_classes: Vec<InfoObjectClass> = Vec::new();
     let mut all_consts: Vec<(String, i128)> = Vec::new();
     let mut const_names_by_mod: HashMap<String, Vec<String>> = HashMap::new();
+    let mut all_templates: HashMap<String, ParamTemplate> = HashMap::new();
     for (_, tokens) in &all_tokens {
         let pre = prescan_tokens(tokens);
         all_classes.extend(pre.classes);
@@ -1363,12 +1558,14 @@ fn resolve_loaded_sources(
         for (m, cs) in pre.const_names_by_module {
             const_names_by_mod.entry(m).or_default().extend(cs);
         }
+        all_templates.extend(pre.templates);
     }
+    let tpl_names: HashSet<String> = all_templates.keys().cloned().collect();
 
     let mut modules_map: HashMap<String, Spec> = HashMap::new();
     let mut module_order: Vec<String> = Vec::new();
     for (label, content) in &loaded_sources {
-        let specs = parse_specs_with_context(content, &all_classes, &all_consts)
+        let specs = parse_specs_with_full_context(content, &all_classes, &all_consts, &all_templates)
             .map_err(|e| ResolveError { message: format!("{label}: {e}") })?;
         for spec in specs {
             let mname = spec.module.name.clone();
@@ -1407,7 +1604,7 @@ fn resolve_loaded_sources(
             };
             let cnames = const_names_by_mod.get(&ig.from_module).map(Vec::as_slice).unwrap_or(&[]);
             for sym in &ig.symbols {
-                if !module_exports_symbol(src_spec, cnames, sym) {
+                if !module_exports_symbol(src_spec, cnames, &tpl_names, sym) {
                     return Err(ResolveError {
                         message: format!("module `{mname}` imports unknown symbol `{sym}` from `{}`", ig.from_module),
                     });
@@ -1884,6 +2081,38 @@ mod tests {
                 assert_eq!(fields[0].name, "a");
                 assert_eq!(fields[1].name, "b");
                 assert_eq!(fields[2].name, "c");
+            }
+            other => panic!("expected Sequence, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_and_monomorphizes_parameterized_types() {
+        let src = r#"
+            ParamDemo DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+            EXT-TYPE ::= CLASS {
+                &extId INTEGER (0..255) UNIQUE,
+                &ExtContent
+            } WITH SYNTAX {
+                &ExtContent IDENTIFIED BY &extId
+            }
+            MyExts EXT-TYPE ::= { { BOOLEAN IDENTIFIED BY 1 } }
+            Extension {EXT-TYPE : ExtensionTypes} ::= SEQUENCE {
+                id      EXT-TYPE.&extId({ExtensionTypes}),
+                content EXT-TYPE.&ExtContent({ExtensionTypes}{@.id})
+            }
+            Wrapper ::= SEQUENCE {
+                ext Extension{{MyExts}}
+            }
+            END
+        "#;
+        let spec = parse_spec(src).expect("parse_spec failed");
+        let inst = spec.module.assignments.iter().find(|a| a.name == "Extension-MyExts").expect("missing monomorphized Extension-MyExts");
+        match &inst.ty {
+            TypeExpr::Sequence { fields, .. } => {
+                assert_eq!(fields.len(), 2);
+                assert!(matches!(&fields[0].ty, TypeExpr::OpenType { object_set: Some(os), .. } if os == "MyExts"));
+                assert!(matches!(&fields[1].ty, TypeExpr::OpenType { object_set: Some(os), at_field: Some(at), .. } if os == "MyExts" && at == "id"));
             }
             other => panic!("expected Sequence, got {other:?}"),
         }
