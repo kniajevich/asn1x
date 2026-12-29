@@ -251,6 +251,8 @@ impl<'a> Lexer<'a> {
     }
 }
 
+const COMP_OF_PREFIX: &str = "__components_of__";
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
@@ -915,6 +917,20 @@ impl Parser {
                 }
                 self.expect(TokenKind::RBracket2)?;
                 extensions.push(ExtItem::Group(group));
+            } else if self.eat_keyword("COMPONENTS") {
+                self.expect_keyword("OF")?;
+                let target = self.expect_ident()?;
+                let f = Field {
+                    name: format!("{COMP_OF_PREFIX}{target}"),
+                    ty: TypeExpr::Reference(target),
+                    optional: false,
+                    default: None,
+                };
+                if in_ext {
+                    extensions.push(ExtItem::Single(f));
+                } else {
+                    fields.push(f);
+                }
             } else if in_ext {
                 extensions.push(ExtItem::Single(self.parse_field()?));
             } else {
@@ -1024,6 +1040,119 @@ impl Parser {
     }
 }
 
+fn resolve_seq_root_fields(lookup: &HashMap<String, TypeExpr>, name: &str) -> Option<Vec<Field>> {
+    let mut cur = name;
+    for _ in 0..16 {
+        match lookup.get(cur)? {
+            TypeExpr::Sequence { fields, .. } | TypeExpr::Set { fields, .. } => {
+                return Some(fields.clone());
+            }
+            TypeExpr::Reference(next) => cur = next.as_str(),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn expand_fields_vec(fields: &mut Vec<Field>, lookup: &HashMap<String, TypeExpr>) -> bool {
+    let mut changed = false;
+    let mut out = Vec::with_capacity(fields.len());
+    for mut f in fields.drain(..) {
+        if let Some(target) = f.name.strip_prefix(COMP_OF_PREFIX) {
+            if let Some(spliced) = resolve_seq_root_fields(lookup, target) {
+                out.extend(spliced);
+                changed = true;
+                continue;
+            }
+        }
+        changed |= expand_components_in_type(&mut f.ty, lookup);
+        out.push(f);
+    }
+    *fields = out;
+    changed
+}
+
+fn expand_components_in_type(ty: &mut TypeExpr, lookup: &HashMap<String, TypeExpr>) -> bool {
+    match ty {
+        TypeExpr::Sequence { fields, extensions, .. }
+        | TypeExpr::Set { fields, extensions, .. } => {
+            let mut changed = expand_fields_vec(fields, lookup);
+            for ext in extensions {
+                match ext {
+                    ExtItem::Single(f) => {
+                        changed |= expand_components_in_type(&mut f.ty, lookup);
+                    }
+                    ExtItem::Group(gf) => {
+                        changed |= expand_fields_vec(gf, lookup);
+                    }
+                }
+            }
+            changed
+        }
+        TypeExpr::Choice { alternatives, extensions, .. } => {
+            let mut changed = false;
+            for f in alternatives {
+                changed |= expand_components_in_type(&mut f.ty, lookup);
+            }
+            for ext in extensions {
+                match ext {
+                    ExtItem::Single(f) => {
+                        changed |= expand_components_in_type(&mut f.ty, lookup);
+                    }
+                    ExtItem::Group(gf) => {
+                        changed |= expand_fields_vec(gf, lookup);
+                    }
+                }
+            }
+            changed
+        }
+        TypeExpr::SequenceOf { element, .. }
+        | TypeExpr::SetOf { element, .. } => expand_components_in_type(element, lookup),
+        TypeExpr::Containing { inner, .. } => expand_components_in_type(inner, lookup),
+        _ => false,
+    }
+}
+
+fn expand_components_of_specs(specs: &mut [Spec]) {
+    for _ in 0..16 {
+        let mut lookup = HashMap::new();
+        for s in specs.iter() {
+            for a in &s.module.assignments {
+                lookup.entry(a.name.clone()).or_insert_with(|| a.ty.clone());
+            }
+        }
+        let mut changed = false;
+        for s in specs.iter_mut() {
+            for a in &mut s.module.assignments {
+                changed |= expand_components_in_type(&mut a.ty, &lookup);
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+fn expand_components_of_map(modules_map: &mut HashMap<String, Spec>) {
+    for _ in 0..16 {
+        let mut lookup = HashMap::new();
+        for s in modules_map.values() {
+            for a in &s.module.assignments {
+                lookup.entry(a.name.clone()).or_insert_with(|| a.ty.clone());
+            }
+        }
+        let mut changed = false;
+        for s in modules_map.values_mut() {
+            for a in &mut s.module.assignments {
+                changed |= expand_components_in_type(&mut a.ty, &lookup);
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
 struct PreScanResult {
     classes: Vec<InfoObjectClass>,
     constants: Vec<(String, i128)>,
@@ -1130,6 +1259,7 @@ pub fn parse_specs_with_context(
     if specs.is_empty() {
         return Err(parser.err("empty ASN.1 input"));
     }
+    expand_components_of_specs(&mut specs);
     Ok(specs)
 }
 
@@ -1249,6 +1379,8 @@ fn resolve_loaded_sources(
             modules_map.insert(mname, spec);
         }
     }
+
+    expand_components_of_map(&mut modules_map);
 
     let root_name = match root_module {
         Some(rn) => {
@@ -1739,5 +1871,21 @@ mod tests {
         let m = parse_module(src).expect("parse failed");
         assert_eq!(m.assignments.len(), 2);
         assert!(matches!(&m.assignments[1].ty, TypeExpr::SequenceOf { size: Some(r), .. } if r.min == 1 && r.max == 16 && r.extensible));
+    }
+
+    #[test]
+    fn expands_components_of_root_fields() {
+        let src = "Co DEFINITIONS AUTOMATIC TAGS ::= BEGIN Base ::= SEQUENCE { a BOOLEAN, b INTEGER (0..7), ..., extOnly BOOLEAN } Child ::= SEQUENCE { COMPONENTS OF Base, c BOOLEAN, ... } END";
+        let m = parse_module(src).expect("parse failed");
+        match &m.assignments[1].ty {
+            TypeExpr::Sequence { fields, extensible, .. } => {
+                assert!(*extensible);
+                assert_eq!(fields.len(), 3);
+                assert_eq!(fields[0].name, "a");
+                assert_eq!(fields[1].name, "b");
+                assert_eq!(fields[2].name, "c");
+            }
+            other => panic!("expected Sequence, got {other:?}"),
+        }
     }
 }
