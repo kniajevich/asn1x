@@ -568,6 +568,9 @@ impl Parser {
                     if self.peek().kind == TokenKind::LBrace {
                         self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace)?;
                     }
+                    if self.eat_keyword("WITH") {
+                        let _ = self.eat_keyword("SUCCESSORS") || self.eat_keyword("DESCENDANTS");
+                    }
                     imports.push(ImportGroup { symbols, from_module });
                     break;
                 }
@@ -664,6 +667,21 @@ impl Parser {
         let extensible = if self.peek().kind == TokenKind::Comma {
             self.bump();
             self.expect(TokenKind::Ellipsis)?;
+            if self.peek().kind == TokenKind::Comma {
+                self.bump();
+                let mut depth = 0usize;
+                while self.peek().kind != TokenKind::Eof {
+                    if self.peek().kind == TokenKind::LParen {
+                        depth += 1;
+                    } else if self.peek().kind == TokenKind::RParen {
+                        if depth == 0 {
+                            break;
+                        }
+                        depth -= 1;
+                    }
+                    self.bump();
+                }
+            }
             true
         } else {
             false
@@ -1652,7 +1670,7 @@ mod tests {
 
     #[test]
     fn parses_with_components_and_ref_constraints() {
-        let src = "Wc DEFINITIONS AUTOMATIC TAGS ::= BEGIN Uint8 ::= INTEGER (0..255) Payload ::= SEQUENCE { ver Uint8(3), data BOOLEAN OPTIONAL, extra BOOLEAN OPTIONAL, ... } (WITH COMPONENTS { ..., data PRESENT } | WITH COMPONENTS { ..., extra PRESENT })";
+        let src = "Wc DEFINITIONS AUTOMATIC TAGS ::= BEGIN Uint8 ::= INTEGER (0..255) Payload ::= SEQUENCE { ver Uint8(3), data BOOLEAN OPTIONAL, extra BOOLEAN OPTIONAL, ... } (WITH COMPONENTS { ..., data PRESENT } | WITH COMPONENTS { ..., extra PRESENT }) END";
         let m = parse_module(src).expect("parse failed");
         assert_eq!(m.assignments.len(), 2);
     }
@@ -1670,5 +1688,21 @@ mod tests {
         let m = parse_module(src).expect("parse failed");
         assert!(matches!(&m.assignments[0].ty, TypeExpr::SequenceOf { size: None, .. }));
         assert!(matches!(&m.assignments[1].ty, TypeExpr::Integer { range: None, .. }));
+    }
+
+    #[test]
+    fn parses_with_successors_and_int_range_ext_values() {
+        let dep = "Cdd { 0 4 0 5 1 1 } DEFINITIONS AUTOMATIC TAGS ::= BEGIN IviId ::= INTEGER(1..32767,..., 8388607) END";
+        let main = "Cam { 0 4 0 5 1 2 } DEFINITIONS AUTOMATIC TAGS ::= BEGIN IMPORTS IviId FROM Cdd { 0 4 0 5 1 1 } WITH SUCCESSORS; Wrap ::= SEQUENCE { id IviId } END";
+        let spec = resolve_sources(&[("cam.asn", main), ("cdd.asn", dep)], Some("Cam")).expect("resolve failed");
+        assert!(spec.module.assignments.iter().any(|a| a.name == "IviId"));
+        match &spec.module.assignments.iter().find(|a| a.name == "IviId").unwrap().ty {
+            TypeExpr::Integer { range: Some(r), .. } => {
+                assert_eq!(r.min, 1);
+                assert_eq!(r.max, 32767);
+                assert!(r.extensible);
+            }
+            other => panic!("expected Integer, got {other:?}"),
+        }
     }
 }
