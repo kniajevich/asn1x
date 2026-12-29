@@ -1380,6 +1380,10 @@ pub fn resolve_sources(sources: &[(&str, &str)], root_module: Option<&str>) -> R
     resolve_loaded_sources(owned, &HashMap::new(), root_module)
 }
 
+fn read_asn1_lossy(path: &Path) -> std::io::Result<String> {
+    fs::read(path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+}
+
 fn scan_include_dirs(include_dirs: &[PathBuf]) -> HashMap<String, (String, String)> {
     let mut map = HashMap::new();
     for dir in include_dirs {
@@ -1389,7 +1393,7 @@ fn scan_include_dirs(include_dirs: &[PathBuf]) -> HashMap<String, (String, Strin
         }).collect();
         entries.sort();
         for path in entries {
-            let Ok(content) = fs::read_to_string(&path) else { continue; };
+            let Ok(content) = read_asn1_lossy(&path) else { continue; };
             let Ok(tokens) = Lexer::new(&content).tokenize() else { continue; };
             let label = path.display().to_string();
             for (mname, _) in extract_module_headers(&tokens) {
@@ -1406,7 +1410,7 @@ pub fn resolve_files(paths: &[PathBuf], include_dirs: &[PathBuf], root_module: O
     }
     let mut explicit = Vec::new();
     for p in paths {
-        let content = fs::read_to_string(p).map_err(|e| ResolveError { message: format!("failed to read {}: {e}", p.display()) })?;
+        let content = read_asn1_lossy(p).map_err(|e| ResolveError { message: format!("failed to read {}: {e}", p.display()) })?;
         explicit.push((p.display().to_string(), content));
     }
     let candidates = if include_dirs.is_empty() { HashMap::new() } else { scan_include_dirs(include_dirs) };
@@ -1648,7 +1652,7 @@ mod tests {
 
     #[test]
     fn parses_with_components_and_ref_constraints() {
-        let src = "Wc DEFINITIONS AUTOMATIC TAGS ::= BEGIN Uint8 ::= INTEGER (0..255) Payload ::= SEQUENCE { ver Uint8(3), data BOOLEAN OPTIONAL, extra BOOLEAN OPTIONAL, ... } (WITH COMPONENTS { ..., data PRESENT } | WITH COMPONENTS { ..., extra PRESENT }) END";
+        let src = "Wc DEFINITIONS AUTOMATIC TAGS ::= BEGIN Uint8 ::= INTEGER (0..255) Payload ::= SEQUENCE { ver Uint8(3), data BOOLEAN OPTIONAL, extra BOOLEAN OPTIONAL, ... } (WITH COMPONENTS { ..., data PRESENT } | WITH COMPONENTS { ..., extra PRESENT })";
         let m = parse_module(src).expect("parse failed");
         assert_eq!(m.assignments.len(), 2);
     }
