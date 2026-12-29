@@ -626,12 +626,17 @@ impl Parser {
             } else {
                 let class_name = self.expect_ident()?;
                 self.expect(TokenKind::Assign)?;
-                let cls = self.find_class(&classes, &class_name).cloned();
-                if self.is_object_set_body() {
-                    object_sets.push(self.parse_object_set(item_name, class_name, cls.as_ref())?);
+                if matches!(self.peek().kind, TokenKind::Number(_)) {
+                    let val = self.parse_int_value()?;
+                    self.local_constants.insert(item_name, val);
                 } else {
-                    let values = self.parse_object_body(cls.as_ref())?;
-                    objects.push(InfoObject { name: item_name, class_name, values });
+                    let cls = self.find_class(&classes, &class_name).cloned();
+                    if self.is_object_set_body() {
+                        object_sets.push(self.parse_object_set(item_name, class_name, cls.as_ref())?);
+                    } else {
+                        let values = self.parse_object_body(cls.as_ref())?;
+                        objects.push(InfoObject { name: item_name, class_name, values });
+                    }
                 }
             }
         }
@@ -700,7 +705,29 @@ impl Parser {
         }
         if self.peek().kind != TokenKind::LParen { return Ok(None); }
         self.bump(); self.expect_keyword("SIZE")?;
-        let range = self.parse_int_range_constraint_opt()?;
+        let mut range = self.parse_int_range_constraint_opt()?;
+        if self.peek().kind == TokenKind::Comma {
+            self.bump();
+            self.expect(TokenKind::Ellipsis)?;
+            if self.peek().kind == TokenKind::Comma {
+                self.bump();
+                let mut depth = 0usize;
+                while self.peek().kind != TokenKind::Eof {
+                    if self.peek().kind == TokenKind::LParen {
+                        depth += 1;
+                    } else if self.peek().kind == TokenKind::RParen {
+                        if depth == 0 {
+                            break;
+                        }
+                        depth -= 1;
+                    }
+                    self.bump();
+                }
+            }
+            if let Some(ref mut r) = range {
+                r.extensible = true;
+            }
+        }
         self.expect(TokenKind::RParen)?;
         Ok(range)
     }
@@ -1704,5 +1731,13 @@ mod tests {
             }
             other => panic!("expected Integer, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_outer_extensible_size_and_typed_int_const() {
+        let src = "R2 DEFINITIONS AUTOMATIC TAGS ::= BEGIN ExtId ::= INTEGER (0..255) c1 ExtId ::= 1 Zones ::= SEQUENCE (SIZE(1..16), ...) OF BOOLEAN END";
+        let m = parse_module(src).expect("parse failed");
+        assert_eq!(m.assignments.len(), 2);
+        assert!(matches!(&m.assignments[1].ty, TypeExpr::SequenceOf { size: Some(r), .. } if r.min == 1 && r.max == 16 && r.extensible));
     }
 }
