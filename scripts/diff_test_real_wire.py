@@ -73,7 +73,6 @@ def main() -> int:
         td = pathlib.Path(td)
         cdd_p, cam_p, denm_p = fetch_etsi_r1(td / "vanetza")
 
-        # Generate Rust & C99 codecs from unmodified ETSI R1 CAM & DENM
         rs_cam_per = run([str(CLI), "gen", str(cam_p), str(cdd_p), "--root", "CAM-PDU-Descriptions"]).stdout
         rs_cam_oer = run([str(CLI), "gen-oer", str(cam_p), str(cdd_p), "--root", "CAM-PDU-Descriptions"]).stdout
         c_cam_per = run([str(CLI), "gen-c", str(cam_p), str(cdd_p), "--root", "CAM-PDU-Descriptions"]).stdout
@@ -84,7 +83,6 @@ def main() -> int:
         c_denm_per = run([str(CLI), "gen-c", str(denm_p), str(cdd_p), "--root", "DENM-PDU-Descriptions"]).stdout
         c_denm_oer = run([str(CLI), "gen-c-oer", str(denm_p), str(cdd_p), "--root", "DENM-PDU-Descriptions"]).stdout
 
-        # Reference vectors via pycrate
         py_cam = compile_pycrate([cdd_p, cam_p], td / "py_cam.py").CAM_PDU_Descriptions
         py_denm = compile_pycrate([cdd_p, denm_p], td / "py_denm.py").DENM_PDU_Descriptions
 
@@ -177,14 +175,6 @@ def main() -> int:
         for k, v in vecs.items():
             print(f"pycrate {k} ({len(v) // 2} B): {v}", flush=True)
 
-        # Print struct headers for quick diagnostics if compilation fails
-        def show_snippet(label, text, needle):
-            idx = text.find(needle)
-            if idx != -1:
-                print(f"--- snippet {label}: {needle} ---", flush=True)
-                print(text[idx:idx + 600], flush=True)
-
-        # Build & run Rust verification crate
         rdir = td / "rs_wire"
         (rdir / "src").mkdir(parents=True)
         (rdir / "Cargo.toml").write_text(
@@ -280,7 +270,7 @@ fn main() {{
                         altitude_confidence: denm_per::AltitudeConfidence::Alt00002,
                     }},
                 }},
-                relevance_distance: None, relevance_traffic_direction: None, validity_duration: 600, transmission_interval: None,
+                relevance_distance: None, relevance_traffic_direction: None, validity_duration: denm_per::ValidityDuration(600), transmission_interval: None,
                 station_type: denm_per::StationType(5),
             }},
             situation: Some(denm_per::SituationContainer {{
@@ -358,7 +348,7 @@ fn main() {{
                         altitude_confidence: denm_oer::AltitudeConfidence::Alt00002,
                     }},
                 }},
-                relevance_distance: None, relevance_traffic_direction: None, validity_duration: 600, transmission_interval: None,
+                relevance_distance: None, relevance_traffic_direction: None, validity_duration: denm_oer::ValidityDuration(600), transmission_interval: None,
                 station_type: denm_oer::StationType(5),
             }},
             situation: Some(denm_oer::SituationContainer {{
@@ -378,15 +368,9 @@ fn main() {{
         if rres.returncode != 0:
             print("RUST REAL WIRE TEST FAILED:", flush=True)
             print(rres.stderr[:5000], flush=True)
-            show_snippet("cam_per", rs_cam_per, "pub struct ManagementContainer")
-            show_snippet("denm_per", rs_denm_per, "pub struct ManagementContainer")
-            show_snippet("cam_per", rs_cam_per, "pub enum AltitudeConfidence")
-            show_snippet("cam_per", rs_cam_per, "pub enum CurvatureConfidence")
-            show_snippet("cam_per", rs_cam_per, "pub enum YawRateConfidence")
             return 1
         print(rres.stdout.strip(), flush=True)
 
-        # Strict ISO C99 + ASan + UBSan check
         (td / "cam_per.h").write_text(c_cam_per)
         (td / "cam_oer.h").write_text(c_cam_oer)
         (td / "denm_per.h").write_text(c_denm_per)
@@ -436,10 +420,43 @@ fn main() {{
             '    cam.cam.cam_parameters.high_frequency_container.u.basic_vehicle_container_high_frequency.acceleration_control.bit_len = 7U;',
             f'    static const uint8_t e_cu[] = {{ {c_hex_arr(vecs["cam_uper"])} }};',
             f'    static const uint8_t e_ca[] = {{ {c_hex_arr(vecs["cam_aper"])} }};',
+            f'    static const uint8_t e_cc[] = {{ {c_hex_arr(vecs["cam_coer"])} }};',
             '    asn1x_bw_init(&w, buf, sizeof(buf)); chk_cond("c_cam_ue", CAM_encode(&cam, &w, ASN1X_UPER) == ASN1X_OK && asn1x_bw_finish(&w, &len) == ASN1X_OK); chk_bytes("c_cam_uper", buf, len, e_cu, sizeof(e_cu));',
             '    static CAM_t cam_d; asn1x_br_init(&r, e_cu, sizeof(e_cu)); chk_cond("c_cam_ud", CAM_decode(&cam_d, &r, ASN1X_UPER) == ASN1X_OK && cam_d.header.station_i_d == 123456 && cam_d.cam.generation_delta_time == 5555);',
             '    asn1x_bw_init(&w, buf, sizeof(buf)); chk_cond("c_cam_ae", CAM_encode(&cam, &w, ASN1X_APER) == ASN1X_OK && asn1x_bw_finish(&w, &len) == ASN1X_OK); chk_bytes("c_cam_aper", buf, len, e_ca, sizeof(e_ca));',
             '    asn1x_br_init(&r, e_ca, sizeof(e_ca)); chk_cond("c_cam_ad", CAM_decode(&cam_d, &r, ASN1X_APER) == ASN1X_OK && cam_d.header.station_i_d == 123456);',
+            '    static CAM_oer_t camo; memset(&camo, 0, sizeof(camo));',
+            '    camo.header.protocol_version = 2; camo.header.message_i_d = 2; camo.header.station_i_d = 123456;',
+            '    camo.cam.generation_delta_time = 5555;',
+            '    camo.cam.cam_parameters.basic_container.station_type = 5;',
+            '    camo.cam.cam_parameters.basic_container.reference_position.latitude = 523702160;',
+            '    camo.cam.cam_parameters.basic_container.reference_position.longitude = 48951680;',
+            '    camo.cam.cam_parameters.basic_container.reference_position.position_confidence_ellipse.semi_major_confidence = 10;',
+            '    camo.cam.cam_parameters.basic_container.reference_position.position_confidence_ellipse.semi_minor_confidence = 5;',
+            '    camo.cam.cam_parameters.basic_container.reference_position.position_confidence_ellipse.semi_major_orientation = 100;',
+            '    camo.cam.cam_parameters.basic_container.reference_position.altitude.altitude_value = 1000;',
+            '    camo.cam.cam_parameters.basic_container.reference_position.altitude.altitude_confidence = AltitudeConfidence_OER_ALT_000_01;',
+            '    camo.cam.cam_parameters.high_frequency_container.tag = HighFrequencyContainer_OER_BASIC_VEHICLE_CONTAINER_HIGH_FREQUENCY;',
+            '    camo.cam.cam_parameters.high_frequency_container.u.basic_vehicle_container_high_frequency.heading.heading_value = 1800;',
+            '    camo.cam.cam_parameters.high_frequency_container.u.basic_vehicle_container_high_frequency.heading.heading_confidence = 1;',
+            '    camo.cam.cam_parameters.high_frequency_container.u.basic_vehicle_container_high_frequency.speed.speed_value = 500;',
+            '    camo.cam.cam_parameters.high_frequency_container.u.basic_vehicle_container_high_frequency.speed.speed_confidence = 1;',
+            '    camo.cam.cam_parameters.high_frequency_container.u.basic_vehicle_container_high_frequency.drive_direction = DriveDirection_OER_FORWARD;',
+            '    camo.cam.cam_parameters.high_frequency_container.u.basic_vehicle_container_high_frequency.vehicle_length.vehicle_length_value = 45;',
+            '    camo.cam.cam_parameters.high_frequency_container.u.basic_vehicle_container_high_frequency.vehicle_length.vehicle_length_confidence_indication = VehicleLengthConfidenceIndication_OER_NO_TRAILER_PRESENT;',
+            '    camo.cam.cam_parameters.high_frequency_container.u.basic_vehicle_container_high_frequency.vehicle_width = 18;',
+            '    camo.cam.cam_parameters.high_frequency_container.u.basic_vehicle_container_high_frequency.longitudinal_acceleration.longitudinal_acceleration_value = 0;',
+            '    camo.cam.cam_parameters.high_frequency_container.u.basic_vehicle_container_high_frequency.longitudinal_acceleration.longitudinal_acceleration_confidence = 1;',
+            '    camo.cam.cam_parameters.high_frequency_container.u.basic_vehicle_container_high_frequency.curvature.curvature_value = 0;',
+            '    camo.cam.cam_parameters.high_frequency_container.u.basic_vehicle_container_high_frequency.curvature.curvature_confidence = CurvatureConfidence_OER_ONE_PER_METER_0_00002;',
+            '    camo.cam.cam_parameters.high_frequency_container.u.basic_vehicle_container_high_frequency.curvature_calculation_mode = CurvatureCalculationMode_OER_YAW_RATE_USED;',
+            '    camo.cam.cam_parameters.high_frequency_container.u.basic_vehicle_container_high_frequency.yaw_rate.yaw_rate_value = 0;',
+            '    camo.cam.cam_parameters.high_frequency_container.u.basic_vehicle_container_high_frequency.yaw_rate.yaw_rate_confidence = YawRateConfidence_OER_DEG_SEC_000_01;',
+            '    camo.cam.cam_parameters.high_frequency_container.u.basic_vehicle_container_high_frequency.has_acceleration_control = true;',
+            '    camo.cam.cam_parameters.high_frequency_container.u.basic_vehicle_container_high_frequency.acceleration_control.data[0] = 0xA0U;',
+            '    camo.cam.cam_parameters.high_frequency_container.u.basic_vehicle_container_high_frequency.acceleration_control.bit_len = 7U;',
+            '    asn1x_ow_init(&ow, buf, sizeof(buf)); chk_cond("c_cam_ce", CAM_oer_encode(&camo, &ow) == ASN1X_OER_OK); chk_bytes("c_cam_coer", buf, ow.pos, e_cc, sizeof(e_cc));',
+            '    static CAM_oer_t camo_d; asn1x_or_init(&orr, e_cc, sizeof(e_cc)); chk_cond("c_cam_cd", CAM_oer_decode(&camo_d, &orr) == ASN1X_OER_OK && camo_d.header.station_i_d == 123456 && camo_d.cam.generation_delta_time == 5555);',
             '    static DENM_t denm; memset(&denm, 0, sizeof(denm));',
             '    denm.header.protocol_version = 2; denm.header.message_i_d = 1; denm.header.station_i_d = 42;',
             '    denm.denm.management.action_i_d.originating_station_i_d = 42; denm.denm.management.action_i_d.sequence_number = 1;',
@@ -454,12 +471,26 @@ fn main() {{
             '    denm.denm.has_situation = true; denm.denm.situation.information_quality = 3; denm.denm.situation.event_type.cause_code = 3; denm.denm.situation.event_type.sub_cause_code = 1;',
             f'    static const uint8_t e_du[] = {{ {c_hex_arr(vecs["denm_uper"])} }};',
             f'    static const uint8_t e_da[] = {{ {c_hex_arr(vecs["denm_aper"])} }};',
+            f'    static const uint8_t e_dc[] = {{ {c_hex_arr(vecs["denm_coer"])} }};',
             '    asn1x_bw_init(&w, buf, sizeof(buf)); chk_cond("c_denm_ue", DENM_encode(&denm, &w, ASN1X_UPER) == ASN1X_OK && asn1x_bw_finish(&w, &len) == ASN1X_OK); chk_bytes("c_denm_uper", buf, len, e_du, sizeof(e_du));',
             '    static DENM_t denm_d; asn1x_br_init(&r, e_du, sizeof(e_du)); chk_cond("c_denm_ud", DENM_decode(&denm_d, &r, ASN1X_UPER) == ASN1X_OK && denm_d.header.station_i_d == 42 && denm_d.denm.situation.event_type.cause_code == 3);',
             '    asn1x_bw_init(&w, buf, sizeof(buf)); chk_cond("c_denm_ae", DENM_encode(&denm, &w, ASN1X_APER) == ASN1X_OK && asn1x_bw_finish(&w, &len) == ASN1X_OK); chk_bytes("c_denm_aper", buf, len, e_da, sizeof(e_da));',
             '    asn1x_br_init(&r, e_da, sizeof(e_da)); chk_cond("c_denm_ad", DENM_decode(&denm_d, &r, ASN1X_APER) == ASN1X_OK && denm_d.header.station_i_d == 42);',
-            '    (void)ow; (void)orr;',
-            '    printf("C99 real ETSI CAM/DENM PER checks PASSED: %d", passed); putchar(10);',
+            '    static DENM_oer_t denmo; memset(&denmo, 0, sizeof(denmo));',
+            '    denmo.header.protocol_version = 2; denmo.header.message_i_d = 1; denmo.header.station_i_d = 42;',
+            '    denmo.denm.management.action_i_d.originating_station_i_d = 42; denmo.denm.management.action_i_d.sequence_number = 1;',
+            '    denmo.denm.management.detection_time = 1000000; denmo.denm.management.reference_time = 1000005;',
+            '    denmo.denm.management.event_position.latitude = -100; denmo.denm.management.event_position.longitude = 200;',
+            '    denmo.denm.management.event_position.position_confidence_ellipse.semi_major_confidence = 10;',
+            '    denmo.denm.management.event_position.position_confidence_ellipse.semi_minor_confidence = 10;',
+            '    denmo.denm.management.event_position.position_confidence_ellipse.semi_major_orientation = 0;',
+            '    denmo.denm.management.event_position.altitude.altitude_value = 500;',
+            '    denmo.denm.management.event_position.altitude.altitude_confidence = AltitudeConfidence_OER_ALT_000_02;',
+            '    denmo.denm.management.validity_duration = 600; denmo.denm.management.station_type = 5;',
+            '    denmo.denm.has_situation = true; denmo.denm.situation.information_quality = 3; denmo.denm.situation.event_type.cause_code = 3; denmo.denm.situation.event_type.sub_cause_code = 1;',
+            '    asn1x_ow_init(&ow, buf, sizeof(buf)); chk_cond("c_denm_ce", DENM_oer_encode(&denmo, &ow) == ASN1X_OER_OK); chk_bytes("c_denm_coer", buf, ow.pos, e_dc, sizeof(e_dc));',
+            '    static DENM_oer_t denmo_d; asn1x_or_init(&orr, e_dc, sizeof(e_dc)); chk_cond("c_denm_cd", DENM_oer_decode(&denmo_d, &orr) == ASN1X_OER_OK && denmo_d.header.station_i_d == 42 && denmo_d.denm.situation.event_type.cause_code == 3);',
+            '    printf("C99 real ETSI CAM/DENM UPER/APER/COER checks PASSED: %d", passed); putchar(10);',
             '    return fails ? 1 : 0;',
             '}',
         ])
