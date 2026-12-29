@@ -47,6 +47,11 @@ pub enum DefaultValue {
     Int(i128),
     Ident(String),
     Str(String),
+    HexBytes(Vec<u8>),
+    BitString {
+        bytes: Vec<u8>,
+        bit_len: usize,
+    },
     Null,
 }
 
