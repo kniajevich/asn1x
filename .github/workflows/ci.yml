@@ -61,3 +61,25 @@ jobs:
       - name: Probe ETSI TS 102 941 v2.2.1 security specs (X.683 report)
         continue-on-error: true
         run: python3 scripts/probe_real_specs.py --suite r2-sec
+
+  embedded-cortex-m4:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install ARM Cortex-M4 toolchain
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends gcc-arm-none-eabi
+      - name: Cross-compile C99 PER & COER codecs for ARM Cortex-M4 (-Os -Werror)
+        run: |
+          set -e
+          cargo build --quiet -p asn1-cli
+          TMP=$(mktemp -d)
+          cp runtime/c/asn1x_per.h runtime/c/asn1x_oer.h "$TMP/"
+          ./target/debug/asn1-cli gen-c tests/fixtures/bundle11_etsi_3gpp_smoke.asn -I tests/fixtures --root ETSI-ITS-Smoke > "$TMP/etsi_per.h"
+          ./target/debug/asn1-cli gen-c-oer tests/fixtures/bundle11_etsi_3gpp_smoke.asn -I tests/fixtures --root ETSI-ITS-Smoke > "$TMP/etsi_oer.h"
+          printf '#include "etsi_per.h"\nint arm_per_smoke(const CAMPDU_t *m, uint8_t *buf, size_t cap, size_t *out) { asn1x_bitwriter_t w; asn1x_bw_init(&w, buf, cap); if (CAMPDU_encode(m, &w, ASN1X_UPER) != ASN1X_OK) return -1; return asn1x_bw_finish(&w, out) == ASN1X_OK ? 0 : -1; }\n' > "$TMP/arm_per.c"
+          printf '#include "etsi_oer.h"\nint arm_oer_smoke(const CAMPDU_oer_t *m, uint8_t *buf, size_t cap, size_t *out) { asn1x_oer_writer_t w; asn1x_ow_init(&w, buf, cap); if (CAMPDU_oer_encode(m, &w) != ASN1X_OER_OK) return -1; *out = w.pos; return 0; }\n' > "$TMP/arm_oer.c"
+          arm-none-eabi-gcc -std=c99 -mcpu=cortex-m4 -mthumb -Os -Wall -Wextra -Werror -pedantic -I"$TMP" -c "$TMP/arm_per.c" -o "$TMP/arm_per.o"
+          arm-none-eabi-gcc -std=c99 -mcpu=cortex-m4 -mthumb -Os -Wall -Wextra -Werror -pedantic -I"$TMP" -c "$TMP/arm_oer.c" -o "$TMP/arm_oer.o"
+          arm-none-eabi-size "$TMP/arm_per.o" "$TMP/arm_oer.o"
+          rm -rf "$TMP"
