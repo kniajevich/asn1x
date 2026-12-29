@@ -555,7 +555,7 @@ fn emit_seq_oer(out: &mut String, ty_name: &str, fields: &[Field], extensible: b
         } else { emit_oer_decode_expr(&f.ty, spec, rctx) };
         if f.optional { let _ = writeln!(out, "        let {fname} = if _has_{fname} {{ Some({dec}) }} else {{ None }};"); }
         else if let Some(def) = &f.default { let _ = writeln!(out, "        let {fname} = if _has_{fname} {{ {dec} }} else {{ {} }};", oer_default_expr(&f.ty, def, assignments)); }
-        else { let _ = writeln!(out, "        let {fname} = {dec}; "); }
+        else { let _ = writeln!(out, "        let {fname} = {dec};"); }
     }
     for (i, e) in extensions.iter().enumerate() { let fnm = match e { ExtItem::Single(f) => to_snake_case(&f.name), ExtItem::Group(_) => format!("ext_{i}") }; let _ = writeln!(out, "        let mut {fnm} = None;"); }
     if extensible {
@@ -620,7 +620,7 @@ pub fn generate_rust_oer_spec(spec: &Spec) -> String {
                         let _ = writeln!(out, "                }}\n                let _pl = _ew.finish(); w.write_length(_pl.len())?; w.write_bytes(_pl)?; Ok(()) }}");
                     }
                 }
-                if *extensible { let _ = writeln!(out, "            Self::UnknownExtension(_) => Err(OerError::InvalidTag), "); }
+                if *extensible { let _ = writeln!(out, "            Self::UnknownExtension(_) => Err(OerError::InvalidTag),"); }
                 let _ = writeln!(out, "        }}\n    }}");
                 if use_depth {
                     let _ = writeln!(out, "    pub fn decode_oer(r: &mut OerReader<'_>) -> Result<Self, OerError> {{ Self::decode_oer_d(r, 0) }}");
@@ -653,7 +653,7 @@ pub fn generate_rust_oer_spec(spec: &Spec) -> String {
                 }
                 let _ = writeln!(out, "    pub fn encode_oer(&self, w: &mut OerWriter<'_>) -> Result<(), OerError> {{\n        match self {{");
                 for (name, val) in &vals { let _ = writeln!(out, "            Self::{} => w.write_enumerated({val}),", to_pascal_case(name)); }
-                if *extensible { let _ = writeln!(out, "            Self::UnknownExtension(v) => w.write_enumerated(*v), "); }
+                if *extensible { let _ = writeln!(out, "            Self::UnknownExtension(v) => w.write_enumerated(*v),"); }
                 let _ = writeln!(out, "        }}\n    }}\n    pub fn decode_oer(r: &mut OerReader<'_>) -> Result<Self, OerError> {{\n        match r.read_enumerated()? {{");
                 for (name, val) in &vals { let _ = writeln!(out, "            {val} => Ok(Self::{}),", to_pascal_case(name)); }
                 if *extensible { let _ = writeln!(out, "            v => Ok(Self::UnknownExtension(v)),"); } else { let _ = writeln!(out, "            _ => Err(OerError::ValueOutOfRange),"); }
@@ -825,7 +825,7 @@ mod tests {
         };
         let code = generate_rust_oer(&module);
         assert!(code.contains("pub const ASN1X_MAX_DEPTH: usize = 32;"));
-        assert!(code.contains("pub next: Option<Box<Node>>, "));
+        assert!(code.contains("pub next: Option<Box<Node>>,"));
         assert!(code.contains("Box::new(Node::decode_oer_d(r, _depth + 1)?)"));
     }
 }
