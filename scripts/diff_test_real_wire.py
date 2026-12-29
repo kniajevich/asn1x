@@ -155,6 +155,7 @@ def main() -> int:
                             "altitudeConfidence": "alt-000-02",
                         },
                     },
+                    "validityDuration": 1200,
                     "stationType": 5,
                 },
                 "situation": {
@@ -270,7 +271,7 @@ fn main() {{
                         altitude_confidence: denm_per::AltitudeConfidence::Alt00002,
                     }},
                 }},
-                relevance_distance: None, relevance_traffic_direction: None, validity_duration: denm_per::ValidityDuration(600), transmission_interval: None,
+                relevance_distance: None, relevance_traffic_direction: None, validity_duration: denm_per::ValidityDuration(1200), transmission_interval: None,
                 station_type: denm_per::StationType(5),
             }},
             situation: Some(denm_per::SituationContainer {{
@@ -348,7 +349,7 @@ fn main() {{
                         altitude_confidence: denm_oer::AltitudeConfidence::Alt00002,
                     }},
                 }},
-                relevance_distance: None, relevance_traffic_direction: None, validity_duration: denm_oer::ValidityDuration(600), transmission_interval: None,
+                relevance_distance: None, relevance_traffic_direction: None, validity_duration: denm_oer::ValidityDuration(1200), transmission_interval: None,
                 station_type: denm_oer::StationType(5),
             }},
             situation: Some(denm_oer::SituationContainer {{
@@ -467,7 +468,7 @@ fn main() {{
             '    denm.denm.management.event_position.position_confidence_ellipse.semi_major_orientation = 0;',
             '    denm.denm.management.event_position.altitude.altitude_value = 500;',
             '    denm.denm.management.event_position.altitude.altitude_confidence = AltitudeConfidence_ALT_000_02;',
-            '    denm.denm.management.validity_duration = 600; denm.denm.management.station_type = 5;',
+            '    denm.denm.management.validity_duration = 1200; denm.denm.management.station_type = 5;',
             '    denm.denm.has_situation = true; denm.denm.situation.information_quality = 3; denm.denm.situation.event_type.cause_code = 3; denm.denm.situation.event_type.sub_cause_code = 1;',
             f'    static const uint8_t e_du[] = {{ {c_hex_arr(vecs["denm_uper"])} }};',
             f'    static const uint8_t e_da[] = {{ {c_hex_arr(vecs["denm_aper"])} }};',
@@ -486,7 +487,7 @@ fn main() {{
             '    denmo.denm.management.event_position.position_confidence_ellipse.semi_major_orientation = 0;',
             '    denmo.denm.management.event_position.altitude.altitude_value = 500;',
             '    denmo.denm.management.event_position.altitude.altitude_confidence = AltitudeConfidence_OER_ALT_000_02;',
-            '    denmo.denm.management.validity_duration = 600; denmo.denm.management.station_type = 5;',
+            '    denmo.denm.management.validity_duration = 1200; denmo.denm.management.station_type = 5;',
             '    denmo.denm.has_situation = true; denmo.denm.situation.information_quality = 3; denmo.denm.situation.event_type.cause_code = 3; denmo.denm.situation.event_type.sub_cause_code = 1;',
             '    asn1x_ow_init(&ow, buf, sizeof(buf)); chk_cond("c_denm_ce", DENM_oer_encode(&denmo, &ow) == ASN1X_OER_OK); chk_bytes("c_denm_coer", buf, ow.pos, e_dc, sizeof(e_dc));',
             '    static DENM_oer_t denmo_d; asn1x_or_init(&orr, e_dc, sizeof(e_dc)); chk_cond("c_denm_cd", DENM_oer_decode(&denmo_d, &orr) == ASN1X_OER_OK && denmo_d.header.station_i_d == 42 && denmo_d.denm.situation.event_type.cause_code == 3);',
