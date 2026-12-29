@@ -43,8 +43,7 @@ jobs:
         run: python3 scripts/diff_test_bundle10.py
       - name: Run bundle11 test (IMPORTS, recursion, ETSI ITS & 3GPP smoke)
         run: python3 scripts/diff_test_bundle11.py
-      - name: Run real unmodified ETSI CAM/DENM wire round-trip test
-        continue-on-error: true
+      - name: Run real unmodified ETSI CAM/DENM wire round-trip test (hard gate)
         run: python3 scripts/diff_test_real_wire.py
       - name: Run throughput and footprint benchmark (Rust + C99 vs pycrate)
         run: python3 scripts/bench.py --iters 100000 --py-iters 5000

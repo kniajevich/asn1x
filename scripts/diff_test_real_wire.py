@@ -64,6 +64,23 @@ def c_hex_arr(h: str) -> str:
     return ", ".join(f"0x{b:02X}U" for b in bytes.fromhex(h))
 
 
+def compile_and_run_c(td: pathlib.Path, stem: str, c_src: str) -> None:
+    c_file = td / f"{stem}.c"
+    c_bin = td / stem
+    c_file.write_text(c_src)
+    cres = subprocess.run(
+        ["cc", "-std=c99", "-Wall", "-Wextra", "-Werror", "-pedantic", "-fsanitize=address,undefined", f"-I{td}", f"-I{C_INC_PER}", f"-I{C_INC_OER}", str(c_file), "-o", str(c_bin)],
+        text=True,
+        capture_output=True,
+    )
+    if cres.returncode != 0:
+        print(f"C99 {stem} COMPILE FAILED:", file=sys.stderr)
+        print(cres.stderr[:4000], file=sys.stderr)
+        sys.exit(1)
+    runc = run([str(c_bin)])
+    print(runc.stdout.strip(), flush=True)
+
+
 def main() -> int:
     global CLI
     run(["cargo", "build", "-p", "asn1-cli", "--quiet"], cwd=ROOT)
@@ -376,14 +393,13 @@ fn main() {{
         (td / "cam_oer.h").write_text(c_cam_oer)
         (td / "denm_per.h").write_text(c_denm_per)
         (td / "denm_oer.h").write_text(c_denm_oer)
-        c_src = "\n".join([
+
+        c_cam = "\n".join([
             '#include <stdint.h>',
             '#include <stdio.h>',
             '#include <string.h>',
             '#include "cam_per.h"',
             '#include "cam_oer.h"',
-            '#include "denm_per.h"',
-            '#include "denm_oer.h"',
             'static int fails = 0; static int passed = 0;',
             'static void chk_bytes(const char *nm, const uint8_t *got, size_t glen, const uint8_t *exp, size_t elen) { if (glen != elen || memcmp(got, exp, elen) != 0) { fprintf(stderr, "FAIL %s (len %zu vs %zu)", nm, glen, elen); fputc(10, stderr); fails++; } else { passed++; } }',
             'static void chk_cond(const char *nm, int cond) { if (!cond) { fprintf(stderr, "FAIL %s", nm); fputc(10, stderr); fails++; } else { passed++; } }',
@@ -458,6 +474,23 @@ fn main() {{
             '    camo.cam.cam_parameters.high_frequency_container.u.basic_vehicle_container_high_frequency.acceleration_control.bit_len = 7U;',
             '    asn1x_ow_init(&ow, buf, sizeof(buf)); chk_cond("c_cam_ce", CAM_oer_encode(&camo, &ow) == ASN1X_OER_OK); chk_bytes("c_cam_coer", buf, ow.pos, e_cc, sizeof(e_cc));',
             '    static CAM_oer_t camo_d; asn1x_or_init(&orr, e_cc, sizeof(e_cc)); chk_cond("c_cam_cd", CAM_oer_decode(&camo_d, &orr) == ASN1X_OER_OK && camo_d.header.station_i_d == 123456 && camo_d.cam.generation_delta_time == 5555);',
+            '    printf("C99 real ETSI CAM UPER/APER/COER checks PASSED: %d", passed); putchar(10);',
+            '    return fails ? 1 : 0;',
+            '}',
+        ])
+        compile_and_run_c(td, "test_cam", c_cam)
+
+        c_denm = "\n".join([
+            '#include <stdint.h>',
+            '#include <stdio.h>',
+            '#include <string.h>',
+            '#include "denm_per.h"',
+            '#include "denm_oer.h"',
+            'static int fails = 0; static int passed = 0;',
+            'static void chk_bytes(const char *nm, const uint8_t *got, size_t glen, const uint8_t *exp, size_t elen) { if (glen != elen || memcmp(got, exp, elen) != 0) { fprintf(stderr, "FAIL %s (len %zu vs %zu)", nm, glen, elen); fputc(10, stderr); fails++; } else { passed++; } }',
+            'static void chk_cond(const char *nm, int cond) { if (!cond) { fprintf(stderr, "FAIL %s", nm); fputc(10, stderr); fails++; } else { passed++; } }',
+            'int main(void) {',
+            '    static uint8_t buf[4096]; size_t len = 0U; asn1x_bitwriter_t w; asn1x_bitreader_t r; asn1x_oer_writer_t ow; asn1x_oer_reader_t orr;',
             '    static DENM_t denm; memset(&denm, 0, sizeof(denm));',
             '    denm.header.protocol_version = 2; denm.header.message_i_d = 1; denm.header.station_i_d = 42;',
             '    denm.denm.management.action_i_d.originating_station_i_d = 42; denm.denm.management.action_i_d.sequence_number = 1;',
@@ -491,20 +524,11 @@ fn main() {{
             '    denmo.denm.has_situation = true; denmo.denm.situation.information_quality = 3; denmo.denm.situation.event_type.cause_code = 3; denmo.denm.situation.event_type.sub_cause_code = 1;',
             '    asn1x_ow_init(&ow, buf, sizeof(buf)); chk_cond("c_denm_ce", DENM_oer_encode(&denmo, &ow) == ASN1X_OER_OK); chk_bytes("c_denm_coer", buf, ow.pos, e_dc, sizeof(e_dc));',
             '    static DENM_oer_t denmo_d; asn1x_or_init(&orr, e_dc, sizeof(e_dc)); chk_cond("c_denm_cd", DENM_oer_decode(&denmo_d, &orr) == ASN1X_OER_OK && denmo_d.header.station_i_d == 42 && denmo_d.denm.situation.event_type.cause_code == 3);',
-            '    printf("C99 real ETSI CAM/DENM UPER/APER/COER checks PASSED: %d", passed); putchar(10);',
+            '    printf("C99 real ETSI DENM UPER/APER/COER checks PASSED: %d", passed); putchar(10);',
             '    return fails ? 1 : 0;',
             '}',
         ])
-        c_file = td / "test_real_wire.c"
-        c_bin = td / "test_real_wire"
-        c_file.write_text(c_src)
-        cres = subprocess.run(["cc", "-std=c99", "-Wall", "-Wextra", "-Werror", "-pedantic", "-fsanitize=address,undefined", f"-I{td}", f"-I{C_INC_PER}", f"-I{C_INC_OER}", str(c_file), "-o", str(c_bin)], text=True, capture_output=True)
-        if cres.returncode != 0:
-            print("C99 COMPILE FAILED:", flush=True)
-            print(cres.stderr[:4000], flush=True)
-            return 1
-        runc = run([str(c_bin)])
-        print(runc.stdout.strip(), flush=True)
+        compile_and_run_c(td, "test_denm", c_denm)
         print("ALL REAL UNMODIFIED ETSI CAM/DENM WIRE CHECKS PASSED!", flush=True)
         return 0
 
