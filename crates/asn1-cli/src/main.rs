@@ -79,10 +79,12 @@ fn load_spec(args: &[String]) -> asn1_ast::Spec {
     let inp = parse_input_args(args);
     if inp.files.len() == 1 && inp.include_dirs.is_empty() && inp.root.is_none() {
         let path = &inp.files[0];
-        let src = fs::read_to_string(path).unwrap_or_else(|e| {
-            eprintln!("failed to read {}: {e}", path.display());
-            process::exit(1);
-        });
+        let src = fs::read(path)
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_else(|e| {
+                eprintln!("failed to read {}: {e}", path.display());
+                process::exit(1);
+            });
         return parse_spec(&src).unwrap_or_else(|e| {
             eprintln!("parse error: {e}");
             process::exit(1);

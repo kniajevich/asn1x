@@ -177,13 +177,13 @@ def build_r2_targets(repo_dir: pathlib.Path, asn_files: list[pathlib.Path]) -> l
             mod_to_paths[mod].append(f)
     print(flush=True)
 
-    r1_skip = ("en302637-2v141", "en302637-3v131", "ts102894-2v131")
+    r1_skip = ("en302637-2v141", "en302637-3v131", "ts102894-2v131", "tr103562v211")
     specs = [
         ("ETSI-R2-CDD", ("102894", "v2")),
-        ("ETSI-R2-CAM", ("cam",)),
-        ("ETSI-R2-DENM", ("denm",)),
-        ("ETSI-R2-CPM", ("cpm",)),
-        ("ETSI-R2-VAM", ("vam",)),
+        ("ETSI-R2-CAM", ("-cam",)),
+        ("ETSI-R2-DENM", ("-denm",)),
+        ("ETSI-R2-CPM", ("cpm-",)),
+        ("ETSI-R2-VAM", ("vam-",)),
     ]
     targets: list[tuple[str, list[pathlib.Path], str | None]] = []
     seen_roots: set[pathlib.Path] = set()
