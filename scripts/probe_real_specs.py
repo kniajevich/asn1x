@@ -83,6 +83,15 @@ def resolve_closure(root_file: pathlib.Path, mod_to_paths: dict[str, list[pathli
     return list(seen.keys())
 
 
+def index_modules(asn_files: list[pathlib.Path]) -> dict[str, list[pathlib.Path]]:
+    mod_to_paths: dict[str, list[pathlib.Path]] = collections.defaultdict(list)
+    for f in asn_files:
+        mod = first_module_name(f)
+        if mod:
+            mod_to_paths[mod].append(f)
+    return mod_to_paths
+
+
 def show_context(err_text: str, all_files: dict[str, pathlib.Path]) -> None:
     for line in err_text.splitlines():
         print(f"    {line}", flush=True)
@@ -166,17 +175,7 @@ def build_r1_targets(asn_files: list[pathlib.Path]) -> list[tuple[str, list[path
     return targets
 
 
-def build_r2_targets(repo_dir: pathlib.Path, asn_files: list[pathlib.Path]) -> list[tuple[str, list[pathlib.Path], str | None]]:
-    mod_to_paths: dict[str, list[pathlib.Path]] = collections.defaultdict(list)
-    print("Catalog of .asn files in vanetza:", flush=True)
-    for f in asn_files:
-        rel = f.relative_to(repo_dir).as_posix()
-        mod = first_module_name(f)
-        print(f"  - {rel} (module={mod})", flush=True)
-        if mod:
-            mod_to_paths[mod].append(f)
-    print(flush=True)
-
+def build_r2_its_targets(asn_files: list[pathlib.Path], mod_to_paths: dict[str, list[pathlib.Path]]) -> list[tuple[str, list[pathlib.Path], str | None]]:
     r1_skip = ("en302637-2v141", "en302637-3v131", "ts102894-2v131", "tr103562v211")
     specs = [
         ("ETSI-R2-CDD", ("102894", "v2")),
@@ -199,21 +198,19 @@ def build_r2_targets(repo_dir: pathlib.Path, asn_files: list[pathlib.Path]) -> l
             seen_roots.add(m)
             tag = label if len(matches) == 1 else f"{label}-{m.stem}"
             targets.append((tag, resolve_closure(m, mod_to_paths), first_module_name(m)))
+    return targets
 
+
+def build_r2_sec_targets(asn_files: list[pathlib.Path], mod_to_paths: dict[str, list[pathlib.Path]]) -> list[tuple[str, list[pathlib.Path], str | None]]:
     ts102941_files = [f for f in asn_files if "102941" in f.as_posix().lower() and "v221" in f.as_posix().lower()]
     if not ts102941_files:
         ts102941_files = [f for f in asn_files if "102941" in f.as_posix().lower()]
-    for m in ts102941_files:
-        if m in seen_roots:
-            continue
-        seen_roots.add(m)
-        targets.append((f"TS102941-{m.stem}", resolve_closure(m, mod_to_paths), first_module_name(m)))
-    return targets
+    return [(f"TS102941-{m.stem}", resolve_closure(m, mod_to_paths), first_module_name(m)) for m in ts102941_files]
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--suite", choices=("r1", "r2"), default="r1")
+    parser.add_argument("--suite", choices=("gate", "r1", "r2", "r2-sec"), default="gate")
     args_ns = parser.parse_args()
 
     subprocess.check_call(["cargo", "build", "--quiet", "-p", "asn1-cli"], cwd=ROOT)
@@ -225,8 +222,17 @@ def main() -> int:
         asn_files = fetch_asn_files(repo_dir)
         print(f"Found {len(asn_files)} .asn files in vanetza", flush=True)
         by_name = {f.name: f for f in asn_files}
+        mod_to_paths = index_modules(asn_files)
 
-        targets = build_r1_targets(asn_files) if args_ns.suite == "r1" else build_r2_targets(repo_dir, asn_files)
+        if args_ns.suite == "r1":
+            targets = build_r1_targets(asn_files)
+        elif args_ns.suite == "gate":
+            targets = build_r1_targets(asn_files) + build_r2_its_targets(asn_files, mod_to_paths)
+        elif args_ns.suite == "r2-sec":
+            targets = build_r2_sec_targets(asn_files, mod_to_paths)
+        else:
+            targets = build_r2_its_targets(asn_files, mod_to_paths) + build_r2_sec_targets(asn_files, mod_to_paths)
+
         if not targets:
             print(f"No matching targets found for suite={args_ns.suite}!", flush=True)
             return 1
