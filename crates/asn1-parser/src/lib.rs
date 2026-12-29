@@ -69,6 +69,34 @@ enum TokenKind {
 #[derive(Debug, Clone)]
 struct Token { kind: TokenKind, line: usize, col: usize }
 
+fn parse_hex_str_bytes(hex: &str) -> Vec<u8> {
+    let digits = hex.as_bytes();
+    let mut out = Vec::with_capacity((digits.len() + 1) / 2);
+    let mut i = 0usize;
+    while i < digits.len() {
+        let hi = (digits[i] as char).to_digit(16).unwrap_or(0) as u8;
+        let lo = if i + 1 < digits.len() {
+            (digits[i + 1] as char).to_digit(16).unwrap_or(0) as u8
+        } else {
+            0
+        };
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    out
+}
+
+fn parse_bin_str_bits(bits: &str) -> (Vec<u8>, usize) {
+    let bit_len = bits.len();
+    let mut out = vec![0u8; (bit_len + 7) / 8];
+    for (i, &b) in bits.as_bytes().iter().enumerate() {
+        if b == b'1' {
+            out[i / 8] |= 1u8 << (7 - (i % 8));
+        }
+    }
+    (out, bit_len)
+}
+
 struct Lexer<'a> { src: &'a [u8], pos: usize, line: usize, col: usize }
 
 impl<'a> Lexer<'a> {
@@ -802,8 +830,12 @@ impl Parser {
         match self.peek().kind.clone() {
             TokenKind::Number(n) => { self.bump(); Ok(DefaultValue::Int(n)) }
             TokenKind::Str(s) => { self.bump(); Ok(DefaultValue::Str(s)) }
-            TokenKind::HexStr(s) => { self.bump(); Ok(DefaultValue::Str(format!("'{s}'H"))) }
-            TokenKind::BinStr(s) => { self.bump(); Ok(DefaultValue::Str(format!("'{s}'B"))) }
+            TokenKind::HexStr(s) => { self.bump(); Ok(DefaultValue::HexBytes(parse_hex_str_bytes(&s))) }
+            TokenKind::BinStr(s) => {
+                self.bump();
+                let (bytes, bit_len) = parse_bin_str_bits(&s);
+                Ok(DefaultValue::BitString { bytes, bit_len })
+            }
             TokenKind::Ident(s) => { self.bump(); Ok(DefaultValue::Ident(s)) }
             _ => Err(self.err("expected DEFAULT value literal")),
         }
@@ -1607,8 +1639,8 @@ mod tests {
         assert!(matches!(&m.assignments[1].ty, TypeExpr::OctetString { size: Some(r) } if r.min == 4 && r.max == 4));
         match &m.assignments[2].ty {
             TypeExpr::Sequence { fields, .. } => {
-                assert_eq!(fields[0].default, Some(DefaultValue::Str("'0001'H".to_owned())));
-                assert_eq!(fields[1].default, Some(DefaultValue::Str("'1010'B".to_owned())));
+                assert_eq!(fields[0].default, Some(DefaultValue::HexBytes(vec![0x00, 0x01])));
+                assert_eq!(fields[1].default, Some(DefaultValue::BitString { bytes: vec![0xA0], bit_len: 4 }));
             }
             other => panic!("expected Sequence, got {other:?}"),
         }
