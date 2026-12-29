@@ -407,6 +407,32 @@ fn find_assignment<'a>(assignments: &'a [Assignment], name: &str) -> Option<&'a 
     assignments.iter().find(|a| a.name == name)
 }
 
+fn unwrap_ref_chain<'a>(ty: &'a TypeExpr, assignments: &'a [Assignment]) -> (Vec<String>, &'a TypeExpr) {
+    let mut chain = Vec::new();
+    let mut cur = ty;
+    for _ in 0..32 {
+        match cur {
+            TypeExpr::Reference(rname) => {
+                chain.push(rname.clone());
+                if let Some(a) = find_assignment(assignments, rname) {
+                    cur = &a.ty;
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    (chain, cur)
+}
+
+fn rust_wrap_chain(mut expr: String, chain: &[String]) -> String {
+    for rname in chain.iter().rev() {
+        expr = format!("{}({expr})", to_pascal_case(rname));
+    }
+    expr
+}
+
 fn key_match_pat(kv: &ObjectFieldVal, key_ty: &TypeExpr, spec: &Spec) -> String {
     let eff = resolve_effective_type(key_ty, spec);
     match kv {
@@ -459,6 +485,26 @@ fn rust_default_expr(ty: &TypeExpr, def: &DefaultValue, assignments: &[Assignmen
         DefaultValue::Bool(b) => if *b { "true".to_owned() } else { "false".to_owned() },
         DefaultValue::Int(n) => format!("{n}i128"),
         DefaultValue::Str(s) => format!("{s:?}.to_owned()"),
+        DefaultValue::HexBytes(bytes) => {
+            let (chain, base) = unwrap_ref_chain(ty, assignments);
+            let list = bytes.iter().map(|b| format!("0x{b:02x}u8")).collect::<Vec<_>>().join(", ");
+            let inner = if matches!(base, TypeExpr::BitString { .. }) {
+                format!("(vec![{list}], {}usize)", bytes.len() * 8)
+            } else {
+                format!("vec![{list}]")
+            };
+            rust_wrap_chain(inner, &chain)
+        }
+        DefaultValue::BitString { bytes, bit_len } => {
+            let (chain, base) = unwrap_ref_chain(ty, assignments);
+            let list = bytes.iter().map(|b| format!("0x{b:02x}u8")).collect::<Vec<_>>().join(", ");
+            let inner = if matches!(base, TypeExpr::BitString { .. }) {
+                format!("(vec![{list}], {bit_len}usize)")
+            } else {
+                format!("vec![{list}]")
+            };
+            rust_wrap_chain(inner, &chain)
+        }
         DefaultValue::Null => "()".to_owned(),
         DefaultValue::Ident(ident) => match ty {
             TypeExpr::Enumerated { items, .. } => {
