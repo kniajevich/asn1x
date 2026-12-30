@@ -1,27 +1,29 @@
 # Commercial Licensing — asn1x
 
+Copyright (C) 2026 `kniajevich`
+`SPDX-License-Identifier: GPL-3.0-or-later OR LicenseRef-Commercial`
+
 **asn1x** is a zero-allocation ASN.1 compiler and runtime (**UPER / APER / COER**) engineered as a modern, memory-safe replacement for `asn1c` and an alternative to proprietary toolchains (such as OSS Nokalva) for:
 
+- **V2X / ITS & Automotive:** ETSI Release 1 & Release 2 (`CDD`, `CAM`, `DENM`, `CPM`, `VAM`), IEEE 1609.2
 - **5G / LTE Telecom:** NGAP, S1AP, RRC, F1AP
-- **V2X / ITS & Automotive:** ETSI CAM / DENM, IEEE 1609.2
-- **Resource-constrained embedded targets:** bare-metal MCUs, RTOS firmware, safety-critical ECUs, and Rust `#![no_std]` systems
+- **Resource-constrained embedded targets:** bare-metal ARM Cortex-M4 MCUs, RTOS firmware, safety-critical ECUs, and Rust `#![no_std]` systems
 
-## Planned Dual Licensing Model
+## Dual Licensing Model
 
-> Note: The repository is currently private during pre-release development. No `LICENSE` file is included until public release.
+`asn1x` is offered under a dual-license model (see [NOTICE](NOTICE)):
 
-Upon release, `asn1x` will be offered under a dual-license model:
-
-1. **Open-Source License (`GPLv3`):** Free to use for open-source projects distributed under GPLv3-compatible terms.
-2. **Commercial License:** Allows linking, embedding, and distributing `asn1x` runtime code and generated encoders/decoders inside proprietary closed-source products without GPLv3 copyleft obligations.
+1. **Open-Source License (`GPL-3.0-or-later`):** Free to use for open-source projects distributed under GPLv3-compatible terms.
+2. **Commercial License (`LicenseRef-Commercial`):** Allows linking, embedding, and distributing `asn1x` runtime code and generated encoders/decoders inside proprietary closed-source products without GPLv3 copyleft obligations.
 
 ## Why Teams License asn1x
 
-- **Zero dynamic allocation in C99:** zero `malloc` / `free`, deterministic stack and typed pool-arena memory budgets (`asn1x_<mod>_arena_t`, `asn1x_<mod>_oer_arena_t`), explicit recursion depth limits (`ASN1X_MAX_DEPTH`).
-- **Strict ISO C99 compliance:** verified in CI under `gcc -std=c99 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined` — single-header integration, no VLAs, no zero-length arrays, no implicit `<string.h>` in generated headers.
+- **Zero dynamic allocation in C99:** zero `malloc` / `free`, deterministic stack and typed pool-arena memory budgets (`asn1x_<mod>_arena_t`, `asn1x_<mod>_oer_arena_t`), explicit recursion depth limits (`ASN1X_MAX_DEPTH = 32`).
+- **Strict ISO C99 & ARM Cortex-M4 verified:** checked on every commit under `gcc -std=c99 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined` and `arm-none-eabi-gcc -std=c99 -mcpu=cortex-m4 -mthumb -Os -Wall -Wextra -Werror -pedantic` — single-header integration, no VLAs, no zero-length arrays, no implicit `<string.h>` in generated headers.
 - **Rust `#![no_std]` core codecs:** zero-dependency `asn1-codec-core` (X.691) and `asn1-oer` (X.696).
-- **Differential verification:** automated CI comparison against `pycrate` and strict ITU-T X.691 / X.696 vectors, plus standalone `cargo-fuzz` targets (`fuzz_per`, `fuzz_oer`, `fuzz_parser`).
-- **Modern ASN.1 subset:** multi-file `IMPORTS`, `-I` search paths, unused-symbol pruning, `CLASS` / `WITH SYNTAX`, object sets, open-type dispatchers, `CONTAINING`, PER fragmentation (`>= 16384` / `65536+`), extension groups `[[ ... ]]`, and recursive type graphs.
+- **Real-standard verification:** **65/65 hard CI gate** on 13 unmodified ETSI R1/R2 ITS & IEEE 1609.2 specs plus live bit-for-bit `UPER` / `APER` / `COER` wire round-trip checks on unmodified `ETSI CAM` & `DENM` against `pycrate`, alongside standalone `cargo-fuzz` targets (`fuzz_per`, `fuzz_oer`, `fuzz_parser`).
+- **Modern ASN.1 subset:** multi-file `IMPORTS` (including `WITH SUCCESSORS`), `-I` search paths, unused-symbol pruning, lossy UTF-8 reading for legacy ETSI files, `COMPONENTS OF`, X.683 parameterized type monomorphization, `CLASS` / `WITH SYNTAX`, object sets, open-type dispatchers, `CONTAINING`, PER fragmentation (`>= 16384` / `65536+`), extension groups `[[ ... ]]`, and recursive type graphs.
+- **Ready-to-use build integration:** [CMake](examples/cmake/CMakeLists.txt) and [Cargo `build.rs`](examples/rust-build-rs/build.rs) templates.
 
 ## Commercial Tiers (Contact for Quote)
 
@@ -31,6 +33,10 @@ Upon release, `asn1x` will be offered under a dual-license model:
 | **Enterprise / Multi-Product** | Multiple product lines, Tier-1 / telecom vendors | Organization-wide license, custom ASN.1 spec onboarding (ETSI / 3GPP / IEEE), SLA support |
 | **Custom Engineering** | Certification or specialized targets | Bare-metal/MISRA hardening, `#![no_std]` generated Rust backend, custom encoding rules (DER/BER/XER), dedicated support |
 
+## Disclaimer of Warranty & Hardware Safety Notice
+
+Unless expressly agreed otherwise in a signed commercial agreement, this software and any code generated by it are provided **"AS IS", WITHOUT WARRANTY OF ANY KIND**. The copyright holder (`kniajevich`) assumes no liability for any hardware damage, firmware failure, data loss, or safety/regulatory incidents arising from experiments, testing, or deployment on your own hardware or systems. See [NOTICE](NOTICE) for the full disclaimer.
+
 ## Contact
 
-For commercial licensing inquiries, evaluation builds, or specification onboarding, please contact the repository maintainer (`kniajevich`) via private repository inquiry.
+For commercial licensing inquiries, evaluation builds, or specification onboarding, please contact the copyright holder (`kniajevich`) via private repository inquiry.
