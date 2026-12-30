@@ -2,7 +2,7 @@
 
 Zero-allocation ASN.1 compiler and runtime (**UPER / APER / COER**) targeting **Rust** (`#![no_std]` core codecs) and **strict ISO C99** (single-header, zero `malloc`/`free`, typed pool arenas for recursive types, verified on bare-metal **ARM Cortex-M4**).
 
-> **Status:** Private development repository. Planned dual licensing (**GPLv3** + commercial license; see [COMMERCIAL.md](COMMERCIAL.md)). No `LICENSE` file is distributed prior to public release.
+> **Licensing:** Dual-licensed under **`GPL-3.0-or-later`** OR **commercial license (`LicenseRef-Commercial`)**. See [LICENSE](LICENSE), [NOTICE](NOTICE), and [COMMERCIAL.md](COMMERCIAL.md).
 
 ## Highlights (CI #85, `SampleITS` V2X Message)
 
